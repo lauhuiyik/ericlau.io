@@ -187,7 +187,75 @@ export type Profile = {
   rules: Record<string, string>;
   /** normaliseDescription(description) -> the name to show instead (the bank's text is kept). */
   labels?: Record<string, string>;
+  /** Budgets for something with dates (a trip, a visit), paid for outside the monthly budget. */
+  plans?: Plan[];
 };
+
+/** One row of a plan: an amount in AUD, and in yen when it's spent in yen. */
+export type PlanLine = { label: string; amount: number; yen?: number; note?: string };
+
+/**
+ * A budget for something with dates (a trip, family visiting). `spent` is a hand count (e.g. a fund that's
+ * closed); without one, spending marked "Covered by separate fund" between `from` and `to` counts.
+ * `daily` lines are per day, for every day from `from` to `to`; `lines` are one-offs for the whole plan.
+ */
+export type Plan = {
+  id: string;
+  name: string;
+  from: string;
+  to: string;
+  budget: number;
+  closed?: boolean;
+  spent?: number;
+  spentAsOf?: string;
+  /** Yen per AUD the yen figures were worked out at. */
+  yenRate?: number;
+  daily?: PlanLine[];
+  lines?: PlanLine[];
+  notes?: string[];
+};
+
+const isIsoDay = (v: unknown): v is string => typeof v === "string" && /^\d{4}-\d{2}-\d{2}$/.test(v);
+const finite = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
+
+function planLines(raw: unknown): PlanLine[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  return raw
+    .filter((l) => l && typeof l.label === "string" && finite(l.amount))
+    .map((l) => ({
+      label: String(l.label).slice(0, 80),
+      amount: l.amount,
+      ...(finite(l.yen) ? { yen: l.yen } : {}),
+      ...(typeof l.note === "string" && l.note.trim() ? { note: l.note.trim().slice(0, 160) } : {}),
+    }));
+}
+
+export function normalisePlan(raw: unknown): Plan | null {
+  const p = raw as Plan;
+  if (!p || typeof p !== "object" || typeof p.id !== "string" || !p.id.trim() || typeof p.name !== "string") return null;
+  if (!isIsoDay(p.from) || !isIsoDay(p.to) || p.to < p.from || !finite(p.budget) || p.budget < 0) return null;
+  const daily = planLines(p.daily);
+  const lines = planLines(p.lines);
+  const notes = Array.isArray(p.notes) ? p.notes.filter((n): n is string => typeof n === "string" && !!n.trim()).map((n) => n.slice(0, 300)) : [];
+  return {
+    id: p.id.trim().slice(0, 40),
+    name: p.name.trim().slice(0, 80),
+    from: p.from,
+    to: p.to,
+    budget: p.budget,
+    ...(p.closed === true ? { closed: true } : {}),
+    ...(finite(p.spent) && p.spent >= 0 ? { spent: p.spent } : {}),
+    ...(isIsoDay(p.spentAsOf) ? { spentAsOf: p.spentAsOf } : {}),
+    ...(finite(p.yenRate) && p.yenRate > 0 ? { yenRate: p.yenRate } : {}),
+    ...(daily?.length ? { daily } : {}),
+    ...(lines?.length ? { lines } : {}),
+    ...(notes.length ? { notes } : {}),
+  };
+}
+
+/** Days from `from` to `to`, both counted. */
+export const planDays = (p: Pick<Plan, "from" | "to">) =>
+  Math.round((Date.parse(`${p.to}T00:00:00Z`) - Date.parse(`${p.from}T00:00:00Z`)) / 86_400_000) + 1;
 
 export const EMPTY_PROFILE: Profile = {
   payday: 15,
@@ -253,11 +321,16 @@ function prefixMatch(key: string, rules: Record<string, string>): string | undef
   return out;
 }
 
+/** The override key for one transaction (set for a single charge, e.g. one meal on a family visit). */
+export const txnOverrideKey = (id: string) => `#txn:${id}`;
+
 export function categorise(
-  txn: Pick<Txn, "description">,
+  txn: Pick<Txn, "description"> & { id?: string },
   profile: Profile,
   overrides: Record<string, string>,
 ): Assignment | "uncategorised" {
+  const one = txn.id ? toAssignment(overrides[txnOverrideKey(txn.id)]) : undefined;
+  if (one) return one;
   const key = normaliseDescription(txn.description);
   const fromOverride = toAssignment(overrides[key]);
   if (fromOverride) return fromOverride;
@@ -753,6 +826,9 @@ export function normaliseProfile(raw: unknown): Profile {
     interestRate: nonNegative(p.interestRate),
     startDate: typeof p.startDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(p.startDate) ? p.startDate : undefined,
     cash: normaliseCash(p.cash),
+    ...(Array.isArray(p.plans) && p.plans.some((x) => normalisePlan(x))
+      ? { plans: p.plans.map(normalisePlan).filter((x): x is Plan => !!x) }
+      : {}),
     recurring: Array.isArray(p.recurring)
       ? p.recurring
           .filter(

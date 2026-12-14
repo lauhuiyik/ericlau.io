@@ -4,6 +4,13 @@ import { type FormEvent, type ReactNode, useEffect, useMemo, useRef, useState } 
 import {
   BUCKETS,
   type Assignment,
+  type BalanceReading,
+  type Plan,
+  categorise,
+  cashFromReadings,
+  normalisePlan,
+  planDays,
+  txnOverrideKey,
   type ColumnMapping,
   type Debt,
   type Period,
@@ -57,6 +64,7 @@ import { type PhoneState, type SaveState, type VaultStatus, isWrongPassphrase, u
 const aud0 = new Intl.NumberFormat("en-AU", { style: "currency", currency: "AUD", maximumFractionDigits: 0 });
 const aud2 = new Intl.NumberFormat("en-AU", { style: "currency", currency: "AUD" });
 const money = (n: number) => aud0.format(Math.round(n));
+const money2 = (n: number) => `$${n.toFixed(2)}`;
 const titleCase = (name: string) => name.toLowerCase().replace(/\b\w/g, (c) => c.toUpperCase());
 const short = (iso: string) =>
   new Date(`${iso}T00:00:00Z`).toLocaleDateString("en-AU", { day: "numeric", month: "short", timeZone: "UTC" });
@@ -83,15 +91,154 @@ const TABS = [
 type Tab = (typeof TABS)[number]["id"];
 
 /** A correction file ({ "fix": … }): rows to add or remove, merchant categories, and balances. */
-type FixMatch = { source?: string; date?: string; amount?: number; description?: string };
+/** `within`: days either side of `date` that still match (phone and bank dates can differ by a day or two). */
+type FixMatch = { source?: string; date?: string; within?: number; amount?: number; description?: string };
+const dayGap = (a: string, b: string) => Math.abs(Date.parse(`${a}T00:00:00Z`) - Date.parse(`${b}T00:00:00Z`)) / 86_400_000;
 type FixFile = {
   add?: Txn[];
   remove?: FixMatch[];
   assign?: Record<string, string>;
   cash?: unknown;
+  /** Balances as the banking apps showed them (same as Verify's): cards' totals owed, CommBank's balance. */
+  readings?: BalanceReading[];
+  /** Accounts that make up the cash on hand, by name: each one given replaces the one with that name. */
+  pockets?: { name: string; amount: number }[];
+  pocketsAsOf?: string;
+  owedToYou?: number;
+  /** Categories for single charges (not every charge at that merchant). */
+  assignTxns?: { match: FixMatch; category: string }[];
+  /** Plans to add or replace (matched by id), and plans to delete. */
+  plans?: unknown[];
+  removePlans?: string[];
+  /** Debt repayments to record: `match` is part of the debt's name (several words separated by "|"). */
+  debtLog?: { match: string; period: string; amount: number }[];
   /** Settings to change: the savings set aside each pay, and top-ups from savings by period key. */
   profile?: { savingsTarget?: number; topUps?: Record<string, number>; dailyBudget?: number };
 };
+
+/** Applies a fix file to the data as it stands; the caller saves the returned ops. */
+function applyFixFile(
+  fix: FixFile,
+  now: { txns: Txn[]; profile: Profile; overrides: Record<string, string> },
+): { txns: Txn[]; profile: Profile; ops: VaultOp[]; message: string } {
+  let txnsNow = now.txns;
+  let profileNow = now.profile;
+  const ops: VaultOp[] = [];
+  const done: string[] = [];
+  const matches = (t: Txn, m: FixMatch) =>
+    (!m.source || t.source === m.source) &&
+    (!m.date || (typeof m.within === "number" ? dayGap(t.date, m.date) <= m.within : t.date === m.date)) &&
+    (typeof m.amount !== "number" || Math.abs(t.amount - m.amount) < 0.005) &&
+    (!m.description || normaliseDescription(t.description).includes(normaliseDescription(m.description)));
+  const removeIds = txnsNow.filter((t) => (fix.remove ?? []).some((m) => matches(t, m))).map((t) => t.id);
+  if (removeIds.length) {
+    ops.push({ t: "remove", ids: removeIds });
+    txnsNow = txnsNow.filter((t) => !removeIds.includes(t.id));
+  }
+  const add: Txn[] = (fix.add ?? [])
+    .filter((t) => t && typeof t.date === "string" && typeof t.amount === "number" && typeof t.description === "string")
+    .map((t) => ({
+      ...t,
+      id: t.id ?? `manual|${t.source}|${t.date}|${t.amount.toFixed(2)}|${normaliseDescription(t.description)}`,
+      kind: t.kind ?? "spend",
+      provisional: true,
+      via: MANUAL_VIA,
+      at: t.at ?? `${t.date}T01:00:00.000Z`,
+    }));
+  const merged = mergeTxns(txnsNow, add.filter((t) => tracked(t, profileNow)));
+  txnsNow = merged.txns;
+  if (removeIds.length || merged.added) done.push(`${removeIds.length} removed, ${merged.added} added`);
+  const assign = Object.fromEntries(
+    Object.entries(fix.assign ?? {}).filter(([, v]) => typeof v === "string").map(([k, v]) => [normaliseDescription(k), v]),
+  );
+  if (Object.keys(assign).length) {
+    ops.push({ t: "assign", entries: assign });
+    done.push(`${Object.keys(assign).length} recategorised`);
+  }
+  const one: Record<string, string> = {};
+  const unmatched: string[] = [];
+  for (const a of fix.assignTxns ?? []) {
+    if (!a || typeof a.category !== "string" || !a.match) continue;
+    const hits = txnsNow.filter((t) => matches(t, a.match));
+    if (!hits.length) unmatched.push(`${a.match.description ?? "?"} ${typeof a.match.amount === "number" ? money2(a.match.amount) : ""}`.trim());
+    for (const t of hits) one[txnOverrideKey(t.id)] = a.category;
+  }
+  if (Object.keys(one).length) {
+    ops.push({ t: "assign", entries: one });
+    done.push(`${Object.keys(one).length} single charge${Object.keys(one).length === 1 ? "" : "s"} recategorised`);
+  }
+  if (unmatched.length) done.push(`not on the page yet (add them with Fix): ${unmatched.join(", ")}`);
+  const overridesNow = { ...now.overrides, ...assign, ...one };
+  if (fix.cash) {
+    profileNow = { ...profileNow, cash: normaliseProfile({ cash: fix.cash }).cash };
+    done.push("balances updated");
+  }
+  if (Array.isArray(fix.pockets) && fix.pockets.length) {
+    const pockets = [...(profileNow.cash?.pockets ?? [])];
+    for (const x of fix.pockets) {
+      if (!x || typeof x.name !== "string" || typeof x.amount !== "number" || !Number.isFinite(x.amount)) continue;
+      const i = pockets.findIndex((q) => q.name.trim().toLowerCase() === x.name.trim().toLowerCase());
+      if (i >= 0) pockets[i] = { ...pockets[i], amount: x.amount };
+      else pockets.push({ name: x.name.trim().slice(0, 60), amount: x.amount });
+    }
+    const asOf = typeof fix.pocketsAsOf === "string" && /^\d{4}-\d{2}-\d{2}$/.test(fix.pocketsAsOf) ? fix.pocketsAsOf : todayIso();
+    const total = Math.round(pockets.reduce((a, q) => a + q.amount, 0) * 100) / 100;
+    profileNow = { ...profileNow, cash: { ...(profileNow.cash ?? {}), pockets, bank: { amount: total, asOf } } };
+    done.push(`accounts updated (${money(total)} in total)`);
+  }
+  if (Array.isArray(fix.readings) && fix.readings.length) {
+    profileNow = { ...profileNow, cash: cashFromReadings(fix.readings, txnsNow, profileNow, overridesNow) };
+    done.push(`card balances updated (${fix.readings.map((r) => r.source).join(", ")})`);
+  }
+  if (typeof fix.owedToYou === "number" && fix.owedToYou >= 0) {
+    profileNow = { ...profileNow, cash: { ...(profileNow.cash ?? {}), owedToYou: fix.owedToYou } };
+    done.push(`owed to you ${money(fix.owedToYou)}`);
+  }
+  if (Array.isArray(fix.plans) || Array.isArray(fix.removePlans)) {
+    let plans = [...(profileNow.plans ?? [])];
+    const gone = new Set((fix.removePlans ?? []).filter((x) => typeof x === "string"));
+    plans = plans.filter((p) => !gone.has(p.id));
+    let n = 0;
+    for (const raw of fix.plans ?? []) {
+      const p = normalisePlan(raw);
+      if (!p) continue;
+      const i = plans.findIndex((x) => x.id === p.id);
+      if (i >= 0) plans[i] = p;
+      else plans.push(p);
+      n++;
+    }
+    profileNow = { ...profileNow, plans };
+    done.push(`${n} plan${n === 1 ? "" : "s"} updated${gone.size ? `, ${gone.size} removed` : ""}`);
+  }
+  for (const d of fix.debtLog ?? []) {
+    if (!d || typeof d.match !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(d.period ?? "") || typeof d.amount !== "number") continue;
+    const words = d.match.toLowerCase().split("|").map((w) => w.trim()).filter(Boolean);
+    const i = profileNow.debts.findIndex((x) => words.some((w) => x.name.toLowerCase().includes(w)));
+    if (i < 0) {
+      done.push(`no debt named like "${d.match}" to record`);
+      continue;
+    }
+    const debt = logDebt(profileNow.debts[i], { start: d.period, end: d.period, key: d.period }, d.amount);
+    profileNow = { ...profileNow, debts: profileNow.debts.map((x, j) => (j === i ? debt : x)) };
+    done.push(`${profileNow.debts[i].name}: ${d.amount > 0 ? `paid ${money(d.amount)}` : "skipped"} for the period from ${short(d.period)}`);
+  }
+  const savingsTarget = fix.profile?.savingsTarget;
+  if (typeof savingsTarget === "number" && savingsTarget >= 0) {
+    profileNow = { ...profileNow, savingsTarget };
+    done.push(`savings set to ${money(savingsTarget)}`);
+  }
+  const topUps = normaliseProfile({ topUps: fix.profile?.topUps }).topUps;
+  if (topUps) {
+    profileNow = { ...profileNow, topUps: { ...profileNow.topUps, ...topUps } };
+    done.push("top-up from savings set");
+  }
+  const dailyBudget = fix.profile?.dailyBudget;
+  if (typeof dailyBudget === "number" && dailyBudget >= 0) {
+    profileNow = { ...profileNow, dailyBudget };
+    done.push(`daily budget ${money(dailyBudget)}`);
+  }
+  return { txns: txnsNow, profile: profileNow, ops, message: `${done.join(", ") || "nothing to change"}.` };
+}
 
 const SOURCE_LABEL: Record<string, string> = {
   amex: "Amex",
@@ -152,6 +299,17 @@ export function FinanceApp({ inApp = false }: { inApp?: boolean }) {
   }, [pays.join(), profile.payday]);
 
   const updateProfile = (p: Profile) => vault.apply({ t: "profile", patch: p });
+  function applyUpdate(u: NonNullable<PhoneState["updates"]>[number]) {
+    const res = applyFixFile(u.fix as FixFile, { txns, profile, overrides });
+    const ops: VaultOp[] = [...res.ops];
+    if (res.profile !== profile) ops.unshift({ t: "profile", patch: res.profile });
+    const ids = new Set(txns.map((t) => t.id));
+    const added = res.txns.filter((t) => !ids.has(t.id));
+    if (added.length) ops.push({ t: "txns", add: added });
+    vault.apply(ops);
+    setNotice(`Update applied: ${res.message}`);
+    void vault.dismissNote(u.id).catch(() => undefined);
+  }
   const assign = (description: string, value: string) =>
     vault.apply({ t: "assign", entries: { [normaliseDescription(description)]: value } });
   const removeTxn = (t: Txn) => {
@@ -218,44 +376,12 @@ export function FinanceApp({ inApp = false }: { inApp?: boolean }) {
           const data = JSON.parse(text);
           if (data && typeof data.fix === "object" && data.fix) {
             // A fix file: corrections prepared outside the page (missing payments, a reversed hold, categories,
-            // balances), applied in one go.
-            const fix = data.fix as FixFile;
-            const matches = (t: Txn, m: FixMatch) =>
-              (!m.source || t.source === m.source) &&
-              (!m.date || t.date === m.date) &&
-              (typeof m.amount !== "number" || Math.abs(t.amount - m.amount) < 0.005) &&
-              (!m.description || normaliseDescription(t.description).includes(normaliseDescription(m.description)));
-            const removeIds = txnsNow.filter((t) => (fix.remove ?? []).some((m) => matches(t, m))).map((t) => t.id);
-            if (removeIds.length) {
-              ops.push({ t: "remove", ids: removeIds });
-              txnsNow = txnsNow.filter((t) => !removeIds.includes(t.id));
-            }
-            const add: Txn[] = (fix.add ?? [])
-              .filter((t) => t && typeof t.date === "string" && typeof t.amount === "number" && typeof t.description === "string")
-              .map((t) => ({
-                ...t,
-                id: t.id ?? `manual|${t.source}|${t.date}|${t.amount.toFixed(2)}|${normaliseDescription(t.description)}`,
-                kind: t.kind ?? "spend",
-                provisional: true,
-                via: MANUAL_VIA,
-                at: t.at ?? `${t.date}T01:00:00.000Z`,
-              }));
-            const merged = mergeTxns(txnsNow, add.filter((t) => tracked(t, profileNow)));
-            txnsNow = merged.txns;
-            const assign = Object.fromEntries(
-              Object.entries(fix.assign ?? {}).filter(([, v]) => typeof v === "string").map(([k, v]) => [normaliseDescription(k), v]),
-            );
-            if (Object.keys(assign).length) ops.push({ t: "assign", entries: assign });
-            if (fix.cash) profileNow = { ...profileNow, cash: normaliseProfile({ cash: fix.cash }).cash };
-            const savingsTarget = fix.profile?.savingsTarget;
-            if (typeof savingsTarget === "number" && savingsTarget >= 0) profileNow = { ...profileNow, savingsTarget };
-            const topUps = normaliseProfile({ topUps: fix.profile?.topUps }).topUps;
-            if (topUps) profileNow = { ...profileNow, topUps: { ...profileNow.topUps, ...topUps } };
-            const dailyBudget = fix.profile?.dailyBudget;
-            if (typeof dailyBudget === "number" && dailyBudget >= 0) profileNow = { ...profileNow, dailyBudget };
-            messages.push(
-              `${file.name}: ${removeIds.length} removed, ${merged.added} added, ${Object.keys(assign).length} recategorised${fix.cash ? ", balances updated" : ""}${typeof savingsTarget === "number" ? `, savings set to ${money(savingsTarget)}` : ""}${topUps ? ", top-up from savings set" : ""}${typeof dailyBudget === "number" ? `, daily budget ${money(dailyBudget)}` : ""}.`,
-            );
+            // balances, plans), applied in one go.
+            const res = applyFixFile(data.fix as FixFile, { txns: txnsNow, profile: profileNow, overrides });
+            txnsNow = res.txns;
+            profileNow = res.profile;
+            ops.push(...res.ops);
+            messages.push(`${file.name}: ${res.message}`);
           } else if (Array.isArray(data.txns)) {
             // A backup made by "Download backup". One from before "track from" was set keeps the date set here.
             const restored = normaliseProfile(data.profile);
@@ -449,6 +575,35 @@ export function FinanceApp({ inApp = false }: { inApp?: boolean }) {
         {(notice || vault.notice) && (
           <p className="mt-3 text-sm text-foreground/80">{[vault.notice, notice].filter(Boolean).join(" ")}</p>
         )}
+        {vault.status.s === "unlocked" &&
+          (vault.phone.updates ?? []).map((u) => (
+            <div key={u.id} className="mt-4 max-w-3xl rounded border border-rule p-4 text-sm" role="note">
+              <p className="font-mono text-[11px] uppercase tracking-[0.14em] text-muted">
+                Update waiting · sent {new Date(u.receivedAt).toLocaleString("en-AU", { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" })}
+              </p>
+              {u.summary.length > 0 && (
+                <ul className="mt-2 list-disc space-y-1 pl-5 text-foreground/90">
+                  {u.summary.map((line, i) => (
+                    <li key={i}>{line}</li>
+                  ))}
+                </ul>
+              )}
+              <p className="mt-2 text-muted">Nothing changes until you apply it.</p>
+              <div className="mt-3 flex gap-3">
+                <button className="rounded border border-rule px-3 py-1 hover:border-muted" onClick={() => applyUpdate(u)}>
+                  Apply
+                </button>
+                <button
+                  className="text-muted underline hover:text-foreground"
+                  onClick={() => {
+                    if (window.confirm("Dismiss this update without applying it?")) void vault.dismissNote(u.id);
+                  }}
+                >
+                  Dismiss
+                </button>
+              </div>
+            </div>
+          ))}
       </section>
 
       <VaultPanel
@@ -570,6 +725,10 @@ export function FinanceApp({ inApp = false }: { inApp?: boolean }) {
             perDayLeft={perDayLeft}
             labels={profile.labels}
           />
+
+          {(profile.plans ?? []).length > 0 && (
+            <PlansSection plans={profile.plans ?? []} txns={txns} profile={profile} overrides={overrides} today={todayIso()} />
+          )}
 
           {(carried > 0 || skipped.length > 0) && (
             <section className="border-t border-rule px-4 sm:px-12 py-4 max-w-5xl text-sm" role="note">
@@ -1152,6 +1311,164 @@ const toNum = (v: string) => {
   const n = parseAmount(v);
   return n === null || n < 0 ? undefined : n;
 };
+
+const yenFmt = new Intl.NumberFormat("en-AU", { maximumFractionDigits: 0 });
+const yen = (n: number) => `¥${yenFmt.format(Math.round(n))}`;
+
+/** What a plan has used: the hand count when there is one, else "Covered by separate fund" spending in its dates. */
+function planSpent(plan: Plan, txns: Txn[], profile: Profile, overrides: Record<string, string>) {
+  if (typeof plan.spent === "number") return plan.spent;
+  return txns
+    .filter((t) => t.kind === "spend" && t.date >= plan.from && t.date <= plan.to && categorise(t, profile, overrides) === "separate")
+    .reduce((a, t) => a + t.amount, 0);
+}
+
+function PlanTable({ rows, total, totalLabel }: { rows: Plan["lines"]; total?: { aud: number; yen?: number }; totalLabel?: string }) {
+  if (!rows?.length) return null;
+  const hasYen = rows.some((r) => typeof r.yen === "number");
+  return (
+    <table className="mt-2 w-full max-w-2xl text-sm">
+      <tbody className="divide-y divide-rule">
+        {rows.map((r, i) => (
+          <tr key={i}>
+            <td className="py-1.5 pr-3 text-foreground/90">
+              {r.label}
+              {r.note && <span className="block text-xs text-muted">{r.note}</span>}
+            </td>
+            <td className="py-1.5 pr-3 text-right tabular-nums">{aud2.format(r.amount).replace(/\.00$/, "")}</td>
+            {hasYen && <td className="py-1.5 text-right tabular-nums text-muted">{typeof r.yen === "number" ? yen(r.yen) : "—"}</td>}
+          </tr>
+        ))}
+        {total && (
+          <tr className="font-medium">
+            <td className="py-1.5 pr-3">{totalLabel ?? "Total"}</td>
+            <td className="py-1.5 pr-3 text-right tabular-nums">{aud2.format(total.aud).replace(/\.00$/, "")}</td>
+            {hasYen && <td className="py-1.5 text-right tabular-nums">{typeof total.yen === "number" ? yen(total.yen) : ""}</td>}
+          </tr>
+        )}
+      </tbody>
+    </table>
+  );
+}
+
+function PlansSection({
+  plans,
+  txns,
+  profile,
+  overrides,
+  today,
+}: {
+  plans: Plan[];
+  txns: Txn[];
+  profile: Profile;
+  overrides: Record<string, string>;
+  today: string;
+}) {
+  const ordered = [...plans].sort((a, b) => Number(!!a.closed) - Number(!!b.closed) || a.from.localeCompare(b.from));
+  return (
+    <section className="border-t border-rule px-4 sm:px-12 py-6 sm:py-8 max-w-5xl">
+      <h2 className="font-mono text-[11px] uppercase tracking-[0.18em] text-muted">Plans · paid outside the monthly budget</h2>
+      <div className="mt-4 space-y-8">
+        {ordered.map((p) => {
+          const days = planDays(p);
+          const spent = planSpent(p, txns, profile, overrides);
+          const left = p.budget - spent;
+          const perDay = (p.daily ?? []).reduce((a, l) => a + l.amount, 0);
+          const perDayYen = (p.daily ?? []).every((l) => typeof l.yen === "number")
+            ? (p.daily ?? []).reduce((a, l) => a + (l.yen ?? 0), 0)
+            : undefined;
+          const oneOffs = (p.lines ?? []).reduce((a, l) => a + l.amount, 0);
+          const oneOffsYen = (p.lines ?? []).filter((l) => typeof l.yen === "number").reduce((a, l) => a + (l.yen ?? 0), 0);
+          const dayNow = today >= p.from && today <= p.to ? planDays({ from: p.from, to: today }) : undefined;
+          // Check-ins: the daily money spent by the end of every few days, and the last day.
+          const marks = perDayYen
+            ? Array.from(new Set([...Array.from({ length: Math.floor(days / 3) }, (_, i) => (i + 1) * 3), days])).filter((d) => d <= days)
+            : [];
+          const dateOf = (d: number) => {
+            const x = new Date(Date.parse(`${p.from}T00:00:00Z`) + (d - 1) * 86_400_000);
+            return x.toISOString().slice(0, 10);
+          };
+          return (
+            <div key={p.id}>
+              <div className="flex flex-wrap items-baseline justify-between gap-2">
+                <span className="text-base text-foreground/90">
+                  {p.name}
+                  {p.closed && <span className="ml-2 font-mono text-[11px] uppercase tracking-[0.14em] text-muted">closed</span>}
+                </span>
+                <span className="text-muted">
+                  {short(p.from)} – {short(p.to)} · {days} day{days === 1 ? "" : "s"}
+                  {dayNow && ` · today is day ${dayNow}`}
+                </span>
+              </div>
+              <p className="mt-1 text-sm">
+                Budget <span className="tabular-nums">{money(p.budget)}</span> · used{" "}
+                <span className="tabular-nums">{aud2.format(spent)}</span>
+                {p.spentAsOf && <span className="text-muted"> (to {short(p.spentAsOf)})</span>} ·{" "}
+                {left >= 0 ? (
+                  <span className="tabular-nums" style={{ color: GOOD }}>
+                    {aud2.format(left)} left
+                  </span>
+                ) : (
+                  <span className="tabular-nums" style={{ color: OVER }}>
+                    ⚠ {aud2.format(-left)} over
+                  </span>
+                )}
+                {typeof p.spent !== "number" && !p.closed && (
+                  <span className="block text-xs text-muted">
+                    Counts charges marked &ldquo;Covered by separate fund&rdquo; in these dates; spending on a card the phone doesn&apos;t
+                    see (e.g. a yen card) isn&apos;t in it.
+                  </span>
+                )}
+              </p>
+              {perDay > 0 && (
+                <>
+                  <h3 className="mt-4 text-xs uppercase tracking-[0.14em] text-muted">Every day</h3>
+                  <PlanTable rows={p.daily} total={{ aud: perDay, yen: perDayYen }} totalLabel="Per day" />
+                  <p className="mt-1 text-sm text-muted">
+                    × {days} days = <span className="tabular-nums text-foreground/90">{money(perDay * days)}</span>
+                    {perDayYen !== undefined && ` (${yen(perDayYen * days)})`}. Unspent money rolls into the next day.
+                  </p>
+                </>
+              )}
+              {oneOffs > 0 && (
+                <>
+                  <h3 className="mt-4 text-xs uppercase tracking-[0.14em] text-muted">On top of the daily money</h3>
+                  <PlanTable rows={p.lines} total={{ aud: oneOffs, yen: oneOffsYen || undefined }} />
+                </>
+              )}
+              {perDay > 0 && (
+                <p className="mt-3 text-sm">
+                  Whole plan: <span className="tabular-nums">{money(perDay * days + oneOffs)}</span> of{" "}
+                  <span className="tabular-nums">{money(p.budget)}</span>
+                  {p.yenRate && <span className="text-muted"> · yen at ~¥{p.yenRate} per dollar</span>}
+                </p>
+              )}
+              {marks.length > 0 && perDayYen !== undefined && !p.closed && (
+                <>
+                  <h3 className="mt-4 text-xs uppercase tracking-[0.14em] text-muted">Check-ins · daily money spent by the end of</h3>
+                  <ul className="mt-2 flex flex-wrap gap-x-6 gap-y-1 text-sm">
+                    {marks.map((d) => (
+                      <li key={d} className={dayNow === d ? "text-foreground" : "text-foreground/80"}>
+                        {short(dateOf(d))} (day {d}): <span className="tabular-nums">{yen(perDayYen * d)}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </>
+              )}
+              {p.notes?.length ? (
+                <ul className="mt-3 list-disc space-y-1 pl-5 text-sm text-muted">
+                  {p.notes.map((n, i) => (
+                    <li key={i}>{n}</li>
+                  ))}
+                </ul>
+              ) : null}
+            </div>
+          );
+        })}
+      </div>
+    </section>
+  );
+}
 
 function DebtsSection({ profile, period, onChange }: { profile: Profile; period: Period; onChange: (p: Profile) => void }) {
   const [other, setOther] = useState<Record<number, string>>({});

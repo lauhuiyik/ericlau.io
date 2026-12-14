@@ -235,3 +235,22 @@ export function parseNoteBody(raw: string): Omit<PhoneNote, "receivedAt"> | null
   }
   return out.title || out.text ? out : null;
 }
+
+/**
+ * An update prepared outside the page (by Claude, from the owner's own figures), sealed to the drop box like a
+ * phone note. It is never applied on arrival: the page shows its summary and waits for the owner to apply it.
+ * Title "update (claude)"; text is JSON { summary: string[], fix: { … same as an imported fix file … } }.
+ */
+export type UpdateNote = { summary: string[]; fix: Record<string, unknown> };
+
+export function readUpdateNote(n: PhoneNote): UpdateNote | null {
+  if (!(n.title ?? "").trim().toLowerCase().startsWith("update (claude)")) return null;
+  try {
+    const d = JSON.parse(n.text ?? "");
+    if (!d || typeof d.fix !== "object" || !d.fix) return null;
+    const summary = Array.isArray(d.summary) ? d.summary.filter((x: unknown): x is string => typeof x === "string").slice(0, 30) : [];
+    return { summary, fix: d.fix };
+  } catch {
+    return null;
+  }
+}

@@ -5,7 +5,7 @@ import { MAX_CT_CHARS, type VaultEnvelope, type VaultKdf, parseEnvelope } from "
 import { WrongPassphraseError, deriveKey, newKdf, open, seal } from "@/lib/vault-crypto";
 import { forgetKey, forgetKeyFor, recallKey, rememberKey } from "@/lib/vault-device";
 import { newInboxKeys, newPhoneToken, openInbox, parseInboxEnvelope, sha256Hex } from "@/lib/vault-inbox";
-import { MANUAL_VIA, PAYMENT_VIAS, type PhoneNote, readNote, readVerifyNote } from "@/lib/phone-feed";
+import { MANUAL_VIA, PAYMENT_VIAS, type PhoneNote, readNote, readUpdateNote, readVerifyNote } from "@/lib/phone-feed";
 import { type BalanceReading, type Txn, cashFromReadings } from "@/lib/finance";
 import {
   EMPTY_DATA,
@@ -58,6 +58,8 @@ export type PhoneState = {
   connectedAt?: string;
   /** Notifications with an amount that couldn't be filed: shown to the owner to sort or dismiss. */
   unreadable: { id: string; note: PhoneNote; why: string }[];
+  /** Updates sent to the drop box (by Claude): shown with their summary until applied or dismissed. */
+  updates?: { id: string; receivedAt: string; summary: string[]; fix: Record<string, unknown> }[];
   /** How many payments the last check filed. */
   filed?: number;
   checkedAt?: string;
@@ -435,7 +437,7 @@ function createVault(ui: Setters) {
         const base = { connected: !!r.connected, connectedAt: r.connectedAt as string | undefined, checkedAt: new Date().toISOString() };
         const keys = data.phone;
         if (!keys || !entries.length) {
-          setPhone({ ...phone, ...base, filed: 0 });
+          setPhone({ ...phone, ...base, filed: 0, ...(entries.length ? {} : { updates: [] }) });
           return;
         }
         const add: Txn[] = [];
@@ -443,6 +445,7 @@ function createVault(ui: Setters) {
         const unreadable: PhoneState["unreadable"] = [];
         const log: PhoneLogEntry[] = [];
         const readings: BalanceReading[] = [];
+        const updates: NonNullable<PhoneState["updates"]> = [];
         for (const e of entries) {
           const env = parseInboxEnvelope(e.envelope);
           let note: PhoneNote | null = null;
@@ -455,6 +458,12 @@ function createVault(ui: Setters) {
           }
           if (!note) {
             done.push(e.id);
+            continue;
+          }
+          // An update for the owner to look over: kept in the drop box until applied or dismissed.
+          const update = readUpdateNote(note);
+          if (update) {
+            updates.push({ id: e.id, receivedAt: note.receivedAt, ...update });
             continue;
           }
           // Verify's corrections: balances it read, and phone rows the bank doesn't list.
@@ -513,7 +522,7 @@ function createVault(ui: Setters) {
             // Left in the drop box: read (harmlessly) again next time.
           }
         }
-        setPhone({ ...base, unreadable, filed: add.length });
+        setPhone({ ...base, unreadable, updates, filed: add.length });
         if (!r.more || !saved || !done.length) return;
       }
     })();
@@ -664,7 +673,7 @@ function createVault(ui: Setters) {
 
     async dismissNote(id: string) {
       await api("DELETE", { ids: [id] }, "/inbox");
-      setPhone({ ...phone, unreadable: phone.unreadable.filter((u) => u.id !== id) });
+      setPhone({ ...phone, unreadable: phone.unreadable.filter((u) => u.id !== id), updates: phone.updates?.filter((u) => u.id !== id) });
     },
 
     checkPhone: () => pullInbox(),

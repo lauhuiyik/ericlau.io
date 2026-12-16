@@ -15,7 +15,14 @@ export const BUCKETS = [
   { id: "entertainment", label: "Entertainment" },
   { id: "others", label: "Others" },
   { id: "just_because", label: "Just because" },
+  { id: "oneoff", label: "One-off purchase" },
 ] as const;
+
+/**
+ * The everyday spending the daily budget is for. Bills, "just because" and one-off purchases (a sofa deposit)
+ * still come out of what's left until payday, but don't count against a single day.
+ */
+export const DAILY_BUCKETS = new Set<string>(["food", "entertainment", "others"]);
 
 export type Bucket = (typeof BUCKETS)[number]["id"];
 /** What a rule or override can assign: a budget bucket, or exclude the row. */
@@ -91,7 +98,7 @@ export type Anchor = { amount: number; asOf: string };
  * the latest statement's balance still unpaid, `due` = its due date. `closeDay` (day of month the statement
  * closes) and the 14-day payment window predict the next statement.
  */
-export type CardAnchor = Anchor & { statement?: number; due?: string; closeDay?: number };
+export type CardAnchor = Anchor & { statement?: number; due?: string; closeDay?: number; read?: number };
 
 export const CARD_DEFAULTS: Record<string, { closeDay: number }> = { nab: { closeDay: 16 }, amex: { closeDay: 1 } };
 /** Days from a statement closing to its due date (both cards: about 30-day statements, 14 days to pay). */
@@ -106,6 +113,8 @@ export type CashAnchors = {
   cards?: Record<string, CardAnchor>;
   /** Money others owe you (e.g. supplementary cardholders paying you back). */
   owedToYou?: number;
+  /** Money on its way in (e.g. a currency conversion landing on a card). */
+  incoming?: { label: string; amount: number }[];
 };
 
 export type Recurring = { id: string; name: string; amount: number; day: number; category: string; match?: string };
@@ -189,6 +198,36 @@ export type Profile = {
   labels?: Record<string, string>;
   /** Budgets for something with dates (a trip, a visit), paid for outside the monthly budget. */
   plans?: Plan[];
+  /** Money from a pay period held back for known costs (e.g. flowers, insurance), by period key. */
+  setAside?: SetAside[];
+};
+
+/** `match`: words (separated by "|") in the description of the charge that pays it; once it's paid, it's no longer held back. */
+export type SetAside = { label: string; amount: number; period: string; match?: string };
+
+/** What's still held back for each set-aside: the amount less any matching charge this period. */
+export function setAsideStatus(items: SetAside[], rows: Pick<Txn, "id" | "description" | "amount" | "kind">[]) {
+  const used = new Set<string>();
+  const out = items.map((s) => {
+    const words = (s.match ?? "").split("|").map((w) => normaliseDescription(w)).filter(Boolean);
+    const hits = words.length
+      ? rows.filter((t) => t.kind === "spend" && !used.has(t.id) && words.some((w) => normaliseDescription(t.description).includes(w)))
+      : [];
+    for (const t of hits) used.add(t.id);
+    const spent = hits.reduce((a, t) => a + t.amount, 0);
+    return { ...s, spent, left: Math.max(0, Math.round((s.amount - spent) * 100) / 100) };
+  });
+  return { items: out, left: out.reduce((a, x) => a + x.left, 0), used };
+}
+
+/** A day's spending on a trip, in yen. `extra`: from the one-off lines (experiences, trip buffer), not the daily money. */
+export type PlanSpend = {
+  date: string;
+  yen: number;
+  label?: string;
+  extra?: boolean;
+  /** When it happened (ISO time): set on spends filed from the phone, to spot the same payment sent twice. */
+  at?: string;
 };
 
 /** One row of a plan: an amount in AUD, and in yen when it's spent in yen. */
@@ -213,6 +252,18 @@ export type Plan = {
   daily?: PlanLine[];
   lines?: PlanLine[];
   notes?: string[];
+  /** Days away: not counted as home days in the monthly daily budget. */
+  away?: boolean;
+  /** The yen card: what was loaded, and its balance as last read. */
+  yenLoaded?: number;
+  yenBalance?: number;
+  yenAsOf?: string;
+  spends?: PlanSpend[];
+  /**
+   * Charges that belong to the plan whatever their date (an eSIM or tickets bought before a trip): words from
+   * their description, separated by "|". Counted from 60 days before the plan starts to its last day.
+   */
+  match?: string;
 };
 
 const isIsoDay = (v: unknown): v is string => typeof v === "string" && /^\d{4}-\d{2}-\d{2}$/.test(v);
@@ -250,8 +301,60 @@ export function normalisePlan(raw: unknown): Plan | null {
     ...(daily?.length ? { daily } : {}),
     ...(lines?.length ? { lines } : {}),
     ...(notes.length ? { notes } : {}),
+    ...(p.away === true ? { away: true } : {}),
+    ...(finite(p.yenLoaded) && p.yenLoaded >= 0 ? { yenLoaded: p.yenLoaded } : {}),
+    ...(finite(p.yenBalance) ? { yenBalance: p.yenBalance } : {}),
+    ...(isIsoDay(p.yenAsOf) ? { yenAsOf: p.yenAsOf } : {}),
+    ...(Array.isArray(p.spends) && p.spends.length ? { spends: planSpends(p.spends) } : {}),
+    ...(typeof p.match === "string" && p.match.trim() ? { match: p.match.trim().slice(0, 200) } : {}),
   };
 }
+
+export function planSpends(raw: unknown[]): PlanSpend[] {
+  return raw
+    .filter((x): x is PlanSpend => !!x && isIsoDay((x as PlanSpend).date) && finite((x as PlanSpend).yen))
+    .map((x) => ({
+      date: x.date,
+      yen: x.yen,
+      ...(typeof x.label === "string" && x.label.trim() ? { label: x.label.trim().slice(0, 80) } : {}),
+      ...(x.extra === true ? { extra: true } : {}),
+      ...(typeof x.at === "string" && Number.isFinite(Date.parse(x.at)) ? { at: x.at } : {}),
+    }));
+}
+
+/**
+ * Whether a yen spend is already on the plan: the same amount at nearly the same moment (the Wise app and Google
+ * Wallet can both report one payment), or, with no time to go on, the same amount on the same day at the same place.
+ */
+export function sameYenSpend(a: PlanSpend, b: PlanSpend): boolean {
+  if (a.yen !== b.yen) return false;
+  if (a.at && b.at) return Math.abs(Date.parse(a.at) - Date.parse(b.at)) <= 180_000;
+  if (a.date !== b.date) return false;
+  const x = normaliseDescription(a.label ?? "");
+  const y = normaliseDescription(b.label ?? "");
+  return !x || !y || x.includes(y) || y.includes(x);
+}
+
+/** The open plan spent in yen that a yen payment or balance on `date` belongs to (a balance may be read before the trip). */
+export function yenPlanFor(plans: Plan[] | undefined, date: string, opts: { before?: number } = {}): Plan | undefined {
+  const early = (from: string) => new Date(Date.parse(`${from}T00:00:00Z`) - (opts.before ?? 0) * 86_400_000).toISOString().slice(0, 10);
+  return (plans ?? []).find((p) => !p.closed && !!p.yenRate && date >= early(p.from) && date <= p.to);
+}
+
+/** Days from `from` to `to` (inclusive) that fall in a plan marked away. */
+export function awayDays(profile: Profile, from: string, to: string): Set<string> {
+  const out = new Set<string>();
+  for (const p of profile.plans ?? []) {
+    if (!p.away) continue;
+    const lo = p.from > from ? p.from : from;
+    const hi = p.to < to ? p.to : to;
+    for (let d = lo; d <= hi; d = new Date(Date.parse(`${d}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10)) out.add(d);
+  }
+  return out;
+}
+
+export const setAsideFor = (profile: Profile, period: Period) =>
+  (profile.setAside ?? []).filter((s) => s.period === (period.key ?? period.start));
 
 /** Days from `from` to `to`, both counted. */
 export const planDays = (p: Pick<Plan, "from" | "to">) =>
@@ -826,6 +929,18 @@ export function normaliseProfile(raw: unknown): Profile {
     interestRate: nonNegative(p.interestRate),
     startDate: typeof p.startDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(p.startDate) ? p.startDate : undefined,
     cash: normaliseCash(p.cash),
+    ...(Array.isArray(p.setAside)
+      ? {
+          setAside: p.setAside
+            .filter((x) => x && typeof x.label === "string" && finite(x.amount) && x.amount > 0 && isIsoDay(x.period))
+            .map((x) => ({
+              label: x.label.trim().slice(0, 80),
+              amount: x.amount,
+              period: x.period,
+              ...(typeof x.match === "string" && x.match.trim() ? { match: x.match.trim().slice(0, 120) } : {}),
+            })),
+        }
+      : {}),
     ...(Array.isArray(p.plans) && p.plans.some((x) => normalisePlan(x))
       ? { plans: p.plans.map(normalisePlan).filter((x): x is Plan => !!x) }
       : {}),
@@ -1074,6 +1189,7 @@ function normaliseCash(raw: unknown): CashAnchors | undefined {
       ...(typeof x.statement === "number" && x.statement >= 0 ? { statement: x.statement } : {}),
       ...(isDay(x.due) ? { due: x.due } : {}),
       ...(typeof x.closeDay === "number" && x.closeDay >= 1 && x.closeDay <= 31 ? { closeDay: Math.round(x.closeDay) } : {}),
+      ...(typeof x.read === "number" && Number.isFinite(x.read) ? { read: x.read } : {}),
     };
   }
   return {
@@ -1087,6 +1203,13 @@ function normaliseCash(raw: unknown): CashAnchors | undefined {
       : {}),
     cards,
     ...(typeof c.owedToYou === "number" && c.owedToYou > 0 ? { owedToYou: c.owedToYou } : {}),
+    ...(Array.isArray(c.incoming)
+      ? {
+          incoming: c.incoming
+            .filter((x) => x && typeof x.label === "string" && typeof x.amount === "number" && Number.isFinite(x.amount) && x.amount > 0)
+            .map((x) => ({ label: x.label.slice(0, 80), amount: x.amount })),
+        }
+      : {}),
   };
 }
 
@@ -1280,6 +1403,8 @@ export function cashFromReadings(
         amount: r2(Math.max(0, r.owed - separate(from, r.date) - later)),
         statement: r2(Math.max(0, statement - (statement > 0.005 ? separate(prevClose, lastClose) : 0))),
         asOf: r.date,
+        // What the app showed, so the page can show the card as the bank does (separate-fund charges included).
+        read: r2(r.owed),
       };
       delete cash.cards![r.source].due;
     } else if (r.balance !== undefined && r.source === "commbank") {

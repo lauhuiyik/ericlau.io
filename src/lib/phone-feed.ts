@@ -8,7 +8,7 @@
  * for the owner to look at rather than dropped.
  */
 
-import { type BalanceReading, type Txn, normaliseDescription } from "./finance";
+import { type BalanceReading, type PlanSpend, type Txn, normaliseDescription } from "./finance";
 
 export type PhoneNote = { app?: string; title?: string; text?: string; postedAt?: string; receivedAt: string };
 
@@ -97,6 +97,7 @@ export function readNote(n: PhoneNote, opts: { payAmount?: number } = {}): ReadR
   const appName = (n.app ?? "").trim();
   const named = !!appName && !/^\[.*\]$/.test(appName);
   const app = APPS.find((a) => a.re.test(appName)) ?? (named ? undefined : APPS.find((a) => a.re.test(all)));
+  if (!app && /\bwise\b|transferwise/i.test(appName)) return { kind: "ignore", why: "Wise: not a yen payment on a trip's dates (or declined, a conversion, a top-up)" };
   if (!app) return { kind: "ignore", why: named ? `not a payment app (${appName})` : "no payment app named" };
   const m = all.match(MONEY);
   if (!m) return { kind: "ignore", why: "no amount" };
@@ -168,13 +169,14 @@ export function readNote(n: PhoneNote, opts: { payAmount?: number } = {}): ReadR
 
 /**
  * Corrections from the Finance Feed app's Verify (it compared bank screenshots with what it sent), as notes:
- * - "Balances (Verify)": one line per account, `nab|2026-11-13|owed=4273.94|statement=0`, `commbank|2026-11-13|balance=11630.08`.
+ * - "Balances (Verify)": one line per account, `nab|2026-11-13|owed=4273.94|statement=0`, `commbank|2026-11-13|balance=11630.08`,
+ *   and the yen card (Wise) in yen: `wise|2026-12-23|balance=371000` (optionally `|loaded=446000`, the yen put on it).
  * - "Remove (Verify)": a phone row the bank doesn't list (a declined charge, a reversed hold, a repeat), named by
  *   when the phone saw it and the amount: `source=nab`, `at=<epoch ms>`, `amount=32.00`, `date=…`, `merchant=…`.
  * Anything else (including a payment Verify adds, which reads like a bank alert) is null.
  */
 export type VerifyNote =
-  | { kind: "balances"; readings: BalanceReading[] }
+  | { kind: "balances"; readings: BalanceReading[]; yen: { date: string; balance: number; loaded?: number }[] }
   | { kind: "remove"; source: string; at: number; amount: number; date?: string; merchant?: string };
 
 export function readVerifyNote(n: PhoneNote): VerifyNote | null {
@@ -183,14 +185,22 @@ export function readVerifyNote(n: PhoneNote): VerifyNote | null {
   const num = (v: string | undefined) => (v !== undefined && /^-?\d+(\.\d+)?$/.test(v) ? Number(v) : undefined);
   if (title.startsWith("balances (verify)")) {
     const readings: BalanceReading[] = [];
+    const yen: { date: string; balance: number; loaded?: number }[] = [];
     for (const l of lines) {
       const [source, date, ...kv] = l.split("|").map((x) => x.trim());
+      if (/^wise$/i.test(source ?? "") && /^\d{4}-\d{2}-\d{2}$/.test(date ?? "")) {
+        const f = Object.fromEntries(kv.map((x) => x.split("=").map((y) => y.trim())));
+        const balance = num(f.balance?.replace(/,/g, ""));
+        const loaded = num(f.loaded?.replace(/,/g, ""));
+        if (balance !== undefined && (!f.currency || /^jpy$/i.test(f.currency))) yen.push({ date, balance, ...(loaded !== undefined ? { loaded } : {}) });
+        continue;
+      }
       if (!/^(nab|amex|commbank|ing)$/.test(source ?? "") || !/^\d{4}-\d{2}-\d{2}$/.test(date ?? "")) continue;
       const f = Object.fromEntries(kv.map((x) => x.split("=").map((y) => y.trim())));
       const r: BalanceReading = { source, date, owed: num(f.owed), statement: num(f.statement), balance: num(f.balance) };
       if (r.owed !== undefined || r.balance !== undefined) readings.push(r);
     }
-    return { kind: "balances", readings };
+    return { kind: "balances", readings, yen };
   }
   if (title.startsWith("remove (verify)")) {
     const f = Object.fromEntries(lines.map((l) => [l.slice(0, l.indexOf("=")).trim(), l.slice(l.indexOf("=") + 1).trim()]));
@@ -200,6 +210,46 @@ export function readVerifyNote(n: PhoneNote): VerifyNote | null {
     return { kind: "remove", source: f.source, at, amount, date: f.date, merchant: f.merchant };
   }
   return null;
+}
+
+// ¥1,200 · JP¥1,200 · JPY 1,200 · 1,200 JPY · 1,200 yen · 1,200円
+const YEN = /(?:JP)?[¥￥]\s?(\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?|\bJPY\s?(\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?|(\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?\s?(?:JPY\b|yen\b|円)/i;
+const WISE = /\bwise\b|transferwise/i;
+const YEN_SPENT = /\b(spent|spend|paid|payment|purchase[ds]?|charged|withdr[ae]w|withdrawal|tap(ped)?)\b/i;
+const YEN_NOT_SPENT = /\b(convert(ed)?|conversion|exchanged?|top(ped)?[ -]?up|added|received|moved|balance|rate)\b/i;
+const YEN_REFUND = /\b(refund(ed)?|reversed|returned)\b/i;
+
+/**
+ * A payment in yen on the trip's card (Wise): the Wise app's notification, Google Wallet's for the Wise card, or
+ * a payment the Finance Feed app's Verify read off a Wise screenshot (sent as app=Wise). Dated in Japan's time, so a
+ * late dinner stays on its day. Refunds come back negative. Declined payments, conversions and top-ups: null.
+ */
+export function readYenNote(n: PhoneNote): (PlanSpend & { at: string; via: string }) | null {
+  const title = (n.title ?? "").trim();
+  const text = (n.text ?? "").trim();
+  const all = `${title}\n${text}`;
+  const appName = (n.app ?? "").trim();
+  const wise = WISE.test(appName);
+  // Wallet notes count only for the Wise card: another card in Japan shows up later on its statement in dollars.
+  const wallet = APPS[0].re.test(appName) && WISE.test(all);
+  if (!wise && !wallet) return null;
+  const m = all.match(YEN);
+  if (!m) return null;
+  const value = Number((m[1] ?? m[2] ?? m[3]).replace(/,/g, ""));
+  if (!(value > 0)) return null;
+  if (/\b(declined|failed|unsuccessful|cancell?ed|pending authori[sz]ation)\b/i.test(all)) return null;
+  const refund = YEN_REFUND.test(all);
+  if (!refund && !YEN_SPENT.test(all) && YEN_NOT_SPENT.test(all)) return null;
+  const merchant =
+    merchantOf(title.replace(YEN, " ").replace(WISE, " "), text.replace(YEN, " ")) ||
+    (/\b(atm|withdr[ae]w|withdrawal|cash)\b/i.test(all) ? "Cash (ATM)" : "Card payment");
+  const label = /\batm\b/i.test(merchant) ? "Cash (ATM)" : merchant;
+  const when = whenOf(n);
+  const at = Number.isFinite(when.getTime()) ? when.toISOString() : n.receivedAt;
+  const date = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Tokyo", year: "numeric", month: "2-digit", day: "2-digit" }).format(
+    new Date(at),
+  );
+  return { date, yen: refund ? -value : value, label: refund ? `Refund: ${label}` : label, at, via: wise ? "Wise app" : "Google Wallet" };
 }
 
 /**

@@ -6,10 +6,16 @@ import {
   type Assignment,
   type BalanceReading,
   type Plan,
+  type PlanSpend,
   categorise,
   cashFromReadings,
   normalisePlan,
   planDays,
+  planSpends,
+  awayDays,
+  setAsideFor,
+  setAsideStatus,
+  DAILY_BUCKETS,
   txnOverrideKey,
   type ColumnMapping,
   type Debt,
@@ -105,11 +111,17 @@ type FixFile = {
   pockets?: { name: string; amount: number }[];
   pocketsAsOf?: string;
   owedToYou?: number;
+  /** Money on its way in; replaces the list. */
+  incoming?: { label: string; amount: number }[];
   /** Categories for single charges (not every charge at that merchant). */
   assignTxns?: { match: FixMatch; category: string }[];
   /** Plans to add or replace (matched by id), and plans to delete. */
   plans?: unknown[];
   removePlans?: string[];
+  /** Changes to a plan without resending it: yen card readings, and spending to add (same date+yen+label once). */
+  planUpdates?: { id: string; yenLoaded?: number; yenBalance?: number; yenAsOf?: string; spends?: unknown[]; removeSpendsOn?: string[] }[];
+  /** Money held back from a pay period for known costs; replaces what was set aside for the periods given. */
+  setAside?: { label: string; amount: number; period: string }[];
   /** Debt repayments to record: `match` is part of the debt's name (several words separated by "|"). */
   debtLog?: { match: string; period: string; amount: number }[];
   /** Settings to change: the savings set aside each pay, and top-ups from savings by period key. */
@@ -190,6 +202,11 @@ function applyFixFile(
     profileNow = { ...profileNow, cash: cashFromReadings(fix.readings, txnsNow, profileNow, overridesNow) };
     done.push(`card balances updated (${fix.readings.map((r) => r.source).join(", ")})`);
   }
+  if (Array.isArray(fix.incoming)) {
+    const incoming = normaliseProfile({ cash: { incoming: fix.incoming } }).cash?.incoming ?? [];
+    profileNow = { ...profileNow, cash: { ...(profileNow.cash ?? {}), incoming } };
+    done.push(incoming.length ? `coming in: ${incoming.map((x) => `${x.label} ${money(x.amount)}`).join(", ")}` : "nothing coming in");
+  }
   if (typeof fix.owedToYou === "number" && fix.owedToYou >= 0) {
     profileNow = { ...profileNow, cash: { ...(profileNow.cash ?? {}), owedToYou: fix.owedToYou } };
     done.push(`owed to you ${money(fix.owedToYou)}`);
@@ -209,6 +226,35 @@ function applyFixFile(
     }
     profileNow = { ...profileNow, plans };
     done.push(`${n} plan${n === 1 ? "" : "s"} updated${gone.size ? `, ${gone.size} removed` : ""}`);
+  }
+  for (const u of fix.planUpdates ?? []) {
+    const plans = profileNow.plans ?? [];
+    const i = plans.findIndex((p) => p.id === u?.id);
+    if (i < 0) {
+      done.push(`no plan "${u?.id}" to update`);
+      continue;
+    }
+    const p = { ...plans[i] };
+    if (typeof u.yenLoaded === "number") p.yenLoaded = u.yenLoaded;
+    if (typeof u.yenBalance === "number") p.yenBalance = u.yenBalance;
+    if (typeof u.yenAsOf === "string" && /^\d{4}-\d{2}-\d{2}$/.test(u.yenAsOf)) p.yenAsOf = u.yenAsOf;
+    let spends = (p.spends ?? []).filter((x) => !(u.removeSpendsOn ?? []).includes(x.date));
+    let added = 0;
+    for (const s of planSpends(Array.isArray(u.spends) ? u.spends : [])) {
+      if (spends.some((x) => x.date === s.date && x.yen === s.yen && (x.label ?? "") === (s.label ?? ""))) continue;
+      spends = [...spends, s];
+      added++;
+    }
+    p.spends = spends;
+    profileNow = { ...profileNow, plans: plans.map((x, j) => (j === i ? p : x)) };
+    done.push(`${p.name}: ${added} spend${added === 1 ? "" : "s"} added${typeof u.yenBalance === "number" ? `, yen balance ¥${Math.round(u.yenBalance).toLocaleString("en-AU")}` : ""}`);
+  }
+  if (Array.isArray(fix.setAside)) {
+    const periods = new Set(fix.setAside.map((x) => x?.period));
+    const keep = (profileNow.setAside ?? []).filter((x) => !periods.has(x.period));
+    const add = normaliseProfile({ setAside: fix.setAside }).setAside ?? [];
+    profileNow = { ...profileNow, setAside: [...keep, ...add] };
+    done.push(`${money(add.reduce((a, x) => a + x.amount, 0))} set aside`);
   }
   for (const d of fix.debtLog ?? []) {
     if (!d || typeof d.match !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(d.period ?? "") || typeof d.amount !== "number") continue;
@@ -272,6 +318,7 @@ export function FinanceApp({ inApp = false }: { inApp?: boolean }) {
     window.scrollTo({ top: 0 });
   };
   const [notice, setNotice] = useState<string | null>(null);
+  const [detail, setDetail] = useState(false);
   const [pending, setPending] = useState<PendingFile[]>([]);
   const fileInput = useRef<HTMLInputElement>(null);
 
@@ -299,6 +346,8 @@ export function FinanceApp({ inApp = false }: { inApp?: boolean }) {
   }, [pays.join(), profile.payday]);
 
   const updateProfile = (p: Profile) => vault.apply({ t: "profile", patch: p });
+  const updatePlan = (p: Plan) =>
+    vault.apply({ t: "profile", patch: { plans: (profile.plans ?? []).map((x) => (x.id === p.id ? p : x)) } });
   function applyUpdate(u: NonNullable<PhoneState["updates"]>[number]) {
     const res = applyFixFile(u.fix as FixFile, { txns, profile, overrides });
     const ops: VaultOp[] = [...res.ops];
@@ -508,18 +557,24 @@ export function FinanceApp({ inApp = false }: { inApp?: boolean }) {
       return { name: d.name, amount: logged ?? (left > 0 ? Math.min(d.payment, left) : 0), planned: logged === undefined };
     })
     .filter((d) => d.amount > 0);
+  const away = awayDays(profile, period.start, period.end);
+  const awayName = (profile.plans ?? []).find((x) => x.away && x.to >= period.start && x.from <= period.end)?.name ?? "away";
+  const trip = activeTrip(profile, todayIso());
+  const setAsideNow = setAsideStatus(setAsideFor(profile, period), summary.txns);
+  const runwayDays = isCurrent ? Math.round((Date.parse(period.end) - Date.parse(todayIso())) / 86_400_000) + 1 : 0;
   const runway = isCurrent
     ? {
-        days: Math.round((Date.parse(period.end) - Date.parse(todayIso())) / 86_400_000) + 1,
+        // Home days only: days away (a trip) are paid for by their plan.
+        days: runwayDays - Array.from(away).filter((d) => d >= todayIso()).length,
+        away: Array.from(away).filter((d) => d >= todayIso()).length,
         bills: upcomingCharges(period, profile, todayIso(), txns).reduce((a, x) => a + x.r.amount, 0),
         savingsToGo: Math.max(0, plan.savings - summary.saved),
+        setAside: setAsideNow.left,
+        setAsideLabels: setAsideNow.items.filter((x) => x.left > 0).map((x) => `${x.label} ${money(x.left)}`),
+        until: period.end,
       }
     : undefined;
-  // What's left to spend each day until payday: the same sum as the headline (see PayEquation).
-  const perDayLeft = runway
-    ? (pay + topUpFor(profile, period) - summary.spent - summary.saved - periodDebts.reduce((a, d) => a + d.amount, 0) - carried -
-        runway.bills - runway.savingsToGo) / runway.days
-    : null;
+
   const visibleTxns = summary.txns.filter((t) =>
     focus ? t.assignment === focus : t.kind === "spend" || t.kind === "income",
   );
@@ -702,8 +757,11 @@ export function FinanceApp({ inApp = false }: { inApp?: boolean }) {
 
           {tab === "overview" && (
           <>
-          {/* The month as one sum: pay − everything that's gone out (buckets, savings, debts) = what's left */}
+          {isCurrent && trip && <TripToday plan={trip} txns={txns} profile={profile} overrides={overrides} today={todayIso()} onPlan={updatePlan} />}
+
+          {/* The number that matters: what can still be spent before payday, and per home day. */}
           <PayEquation
+            simple
             pay={pay}
             payNote={summary.income > 0 ? "received this period" : "from settings"}
             topUp={topUpFor(profile, period)}
@@ -722,14 +780,35 @@ export function FinanceApp({ inApp = false }: { inApp?: boolean }) {
             today={todayIso()}
             rows={summary.txns}
             budget={dailyBudgetFor(profile, period)}
-            perDayLeft={perDayLeft}
+            perDayLeft={null}
             labels={profile.labels}
+            away={away}
+            awayLabel={awayName}
+            planned={setAsideNow.used}
+            uncategorised={uncategorised.length}
+            onCategorise={() => setTab("transactions")}
           />
 
-          {(profile.plans ?? []).length > 0 && (
-            <PlansSection plans={profile.plans ?? []} txns={txns} profile={profile} overrides={overrides} today={todayIso()} />
-          )}
+          <OweHave txns={txns} profile={profile} overrides={overrides} today={todayIso()} />
 
+          <PlansCompact
+            plans={profile.plans ?? []}
+            txns={txns}
+            profile={profile}
+            overrides={overrides}
+            today={todayIso()}
+            skip={isCurrent ? trip?.id : undefined}
+            onPlan={updatePlan}
+          />
+
+          <section className="border-t border-rule px-4 sm:px-12 py-5 max-w-5xl">
+            <button className="text-sm text-muted underline hover:text-foreground" onClick={() => setDetail(!detail)}>
+              {detail ? "Hide detail" : "More detail: categories, statements, balances"}
+            </button>
+          </section>
+
+          {detail && (
+          <>
           {(carried > 0 || skipped.length > 0) && (
             <section className="border-t border-rule px-4 sm:px-12 py-4 max-w-5xl text-sm" role="note">
               {carried > 0 && (
@@ -817,14 +896,6 @@ export function FinanceApp({ inApp = false }: { inApp?: boolean }) {
             </div>
           </section>
 
-          {uncategorised.length > 0 && (
-            <p className="border-t border-rule px-4 sm:px-12 py-4 text-sm max-w-5xl">
-              <button className="underline" onClick={() => setTab("transactions")}>
-                {uncategorised.length} transaction{uncategorised.length === 1 ? "" : "s"} need a category →
-              </button>
-            </p>
-          )}
-
           <CashPanel
             txns={txns}
             profile={profile}
@@ -834,6 +905,8 @@ export function FinanceApp({ inApp = false }: { inApp?: boolean }) {
             planned={debtsForPeriod(profile, shift(here(todayIso()), 1)) + plan.savings}
             pay={plan.pay}
           />
+          </>
+          )}
           </>
           )}
 
@@ -1313,14 +1386,28 @@ const toNum = (v: string) => {
 };
 
 const yenFmt = new Intl.NumberFormat("en-AU", { maximumFractionDigits: 0 });
-const yen = (n: number) => `¥${yenFmt.format(Math.round(n))}`;
+const yen = (n: number) => (Math.round(n) < 0 ? `−¥${yenFmt.format(-Math.round(n))}` : `¥${yenFmt.format(Math.round(n))}`);
 
 /** What a plan has used: the hand count when there is one, else "Covered by separate fund" spending in its dates. */
+/** Charges a plan names by description (`match`), from 60 days before it starts to its last day. */
+function planMatched(plan: Plan, t: Txn) {
+  const words = (plan.match ?? "").split("|").map((w) => normaliseDescription(w)).filter(Boolean);
+  if (!words.length) return false;
+  const earliest = new Date(Date.parse(`${plan.from}T00:00:00Z`) - 60 * 86_400_000).toISOString().slice(0, 10);
+  return t.date >= earliest && t.date <= plan.to && words.some((w) => normaliseDescription(t.description).includes(w));
+}
+
 function planSpent(plan: Plan, txns: Txn[], profile: Profile, overrides: Record<string, string>) {
   if (typeof plan.spent === "number") return plan.spent;
-  return txns
-    .filter((t) => t.kind === "spend" && t.date >= plan.from && t.date <= plan.to && categorise(t, profile, overrides) === "separate")
+  const cards = txns
+    .filter(
+      (t) =>
+        t.kind === "spend" &&
+        ((t.date >= plan.from && t.date <= plan.to && categorise(t, profile, overrides) === "separate") || planMatched(plan, t)),
+    )
     .reduce((a, t) => a + t.amount, 0);
+  const yenSpent = (plan.spends ?? []).reduce((a, x) => a + x.yen, 0);
+  return cards + (plan.yenRate ? yenSpent / plan.yenRate : 0);
 }
 
 function PlanTable({ rows, total, totalLabel }: { rows: Plan["lines"]; total?: { aud: number; yen?: number }; totalLabel?: string }) {
@@ -1351,122 +1438,544 @@ function PlanTable({ rows, total, totalLabel }: { rows: Plan["lines"]; total?: {
   );
 }
 
-function PlansSection({
+/**
+ * A trip spent in yen, day by day: the daily money (rolling forward), today's allowance, the one-off lines
+ * (experiences, trip buffer), and the yen card's balance against what's itemised.
+ */
+function YenDays({
+  plan,
+  perDayYen,
+  today,
+  onSpends,
+}: {
+  plan: Plan;
+  perDayYen: number;
+  today: string;
+  /** Saves the plan's yen spends after a change made here. */
+  onSpends?: (spends: PlanSpend[]) => void;
+}) {
+  const days = planDays(plan);
+  const dateOf = (i: number) => new Date(Date.parse(`${plan.from}T00:00:00Z`) + i * 86_400_000).toISOString().slice(0, 10);
+  const all = Array.from({ length: days }, (_, i) => dateOf(i));
+  const spends = plan.spends ?? [];
+  const daily = spends.filter((x) => !x.extra);
+  const extras = spends.filter((x) => x.extra);
+  const sum = (xs: { yen: number }[]) => xs.reduce((a, x) => a + x.yen, 0);
+  const on = (d: string) => sum(daily.filter((x) => x.date === d));
+  const started = today >= plan.from;
+  const ended = today > plan.to;
+  const dayNow = started && !ended ? all.indexOf(today) + 1 : undefined;
+  const before = (d: string) => sum(daily.filter((x) => x.date < d));
+  // Today: the day's money plus whatever earlier days left unspent.
+  const todayAllowance = dayNow ? perDayYen * dayNow - before(today) : undefined;
+  const todaySpent = dayNow ? on(today) : 0;
+  const daysLeft = dayNow ? days - dayNow + 1 : started ? 0 : days;
+  const dailyLeft = perDayYen * days - sum(daily);
+  const extraBudget = (plan.lines ?? []).reduce((a, l) => a + (l.yen ?? 0), 0);
+  const extraSpent = sum(extras);
+  const onCard = plan.yenLoaded !== undefined && plan.yenBalance !== undefined ? plan.yenLoaded - plan.yenBalance : undefined;
+  const unlisted = onCard !== undefined ? onCard - sum(spends) : 0;
+  const [picked, setPicked] = useState<string | null>(null);
+  const [editing, setEditing] = useState<number | null>(null);
+  // Removing asks for a second tap here, not a pop-up: the phone app's view may not show pop-ups.
+  const [removing, setRemoving] = useState<number | null>(null);
+  const shown = picked ?? (dayNow ? today : null);
+  const label = "font-mono text-[10px] uppercase tracking-[0.18em] text-muted";
+  const k = (n: number) => (Math.abs(n) >= 10000 ? `${(n / 1000).toFixed(0)}k` : yenFmt.format(Math.round(n)));
+  if (!started && !spends.length && plan.yenBalance === undefined) return null;
+  return (
+    <div className="mt-4">
+      <h3 className={label}>Day by day in yen · ¥{yenFmt.format(perDayYen)} a day, unspent rolls forward</h3>
+      <div className="mt-2 flex flex-wrap gap-x-10 gap-y-3 text-sm tabular-nums">
+        {todayAllowance !== undefined && (
+          <div>
+            <div className="text-muted">Today you can spend</div>
+            <div className="text-2xl font-semibold" style={{ color: todayAllowance - todaySpent >= 0 ? GOOD : OVER }}>
+              {yen(todayAllowance - todaySpent)}
+            </div>
+            <div className="text-xs text-muted">
+              {yen(todaySpent)} spent of {yen(todayAllowance)}
+            </div>
+          </div>
+        )}
+        <div>
+          <div className="text-muted">Daily money left</div>
+          <div className="text-2xl font-semibold" style={{ color: dailyLeft >= 0 ? GOOD : OVER }}>
+            {yen(dailyLeft)}
+          </div>
+          <div className="text-xs text-muted">
+            {dayNow
+              ? daysLeft > 1
+                ? `for today and ${daysLeft - 1} more day${daysLeft === 2 ? "" : "s"}`
+                : "for today"
+              : !started
+                ? `${days} days at ${yen(perDayYen)}`
+                : "trip over"}
+          </div>
+        </div>
+        {extraBudget > 0 && (
+          <div>
+            <div className="text-muted">Experiences + trip buffer</div>
+            <div className="text-2xl font-semibold" style={{ color: extraBudget - extraSpent >= 0 ? GOOD : OVER }}>
+              {yen(extraBudget - extraSpent)}
+            </div>
+            <div className="text-xs text-muted">
+              {yen(extraSpent)} spent of {yen(extraBudget)}
+            </div>
+          </div>
+        )}
+        {plan.yenBalance !== undefined && (
+          <div>
+            <div className="text-muted">Yen card{plan.yenAsOf ? ` · ${short(plan.yenAsOf)}` : ""}</div>
+            <div className="text-2xl font-semibold">{yen(plan.yenBalance)}</div>
+            {plan.yenLoaded !== undefined && (
+              <div className="text-xs text-muted">
+                of {yen(plan.yenLoaded)} loaded
+                {unlisted > 1 && ` · ${yen(unlisted)} not itemised yet`}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+      <div className="mt-4 grid max-w-md grid-cols-7 gap-1 text-center text-[11px] tabular-nums">
+        {all.map((d, i) => {
+          const future = d > today;
+          const spent = on(d);
+          const allowance = perDayYen * (i + 1) - before(d);
+          const over = !future && spent > allowance;
+          return (
+            <button
+              key={d}
+              onClick={() => {
+                setPicked(picked === d ? null : d);
+                setEditing(null);
+              }}
+              className={`rounded border px-0.5 py-1 ${d === shown ? "bg-foreground/10" : ""} ${d === today ? "border-foreground" : "border-rule"}`}
+              aria-label={`${short(d)}: ${future ? "to come" : `¥${Math.round(spent)} spent`}`}
+            >
+              <div className="text-muted">{short(d)}</div>
+              <div style={over ? { color: OVER } : undefined} className={future ? "text-muted" : "text-foreground/90"}>
+                {future && !spent ? "·" : k(spent)}
+              </div>
+            </button>
+          );
+        })}
+      </div>
+      {shown && (
+        <div className="mt-3 max-w-md text-sm">
+          <div className="flex justify-between gap-4">
+            <span className="text-foreground/90">{short(shown)}</span>
+            <span className="tabular-nums">
+              {yen(on(shown))}
+              {extras.some((x) => x.date === shown) && (
+                <span className="text-muted"> daily · {yen(sum(extras.filter((x) => x.date === shown)))} experiences</span>
+              )}
+            </span>
+          </div>
+          {spends.some((x) => x.date === shown) ? (
+            <ul className="mt-1 text-muted">
+              {spends.map((x, i) =>
+                x.date !== shown ? null : (
+                  <li key={i}>
+                    <button
+                      className="flex w-full justify-between gap-4 py-0.5 text-left"
+                      disabled={!onSpends}
+                      onClick={() => {
+                        setEditing(editing === i ? null : i);
+                        setRemoving(null);
+                      }}
+                    >
+                      <span className="min-w-0 break-words">
+                        {x.label ?? "Spending"}
+                        {x.extra && " (experiences / buffer)"}
+                      </span>
+                      <span className="tabular-nums">{yen(x.yen)}</span>
+                    </button>
+                    {onSpends && editing === i && (
+                      <div className="flex flex-wrap gap-x-5 gap-y-1 pb-1 text-xs">
+                        <button
+                          className="underline hover:text-foreground"
+                          onClick={() => {
+                            onSpends(spends.map((y, j) => (j === i ? { ...y, extra: !y.extra || undefined } : y)));
+                            setEditing(null);
+                          }}
+                        >
+                          {x.extra ? "Count it in the daily money" : "Move to experiences + buffer"}
+                        </button>
+                        <button
+                          className="underline hover:text-foreground"
+                          style={removing === i ? { color: OVER } : undefined}
+                          onClick={() => {
+                            if (removing !== i) return setRemoving(i);
+                            onSpends(spends.filter((_, j) => j !== i));
+                            setEditing(null);
+                            setRemoving(null);
+                          }}
+                        >
+                          {removing === i ? "Tap again to remove it" : "Remove"}
+                        </button>
+                      </div>
+                    )}
+                  </li>
+                ),
+              )}
+            </ul>
+          ) : (
+            <p className="mt-1 text-muted">{shown > today ? "Still to come." : "Nothing itemised."}</p>
+          )}
+        </div>
+      )}
+      <p className="mt-2 text-xs text-muted">
+        From the phone (Wise payments and Verify) and screenshots{onSpends ? ". Tap a payment to move it to experiences or remove it" : ""}.
+      </p>
+    </div>
+  );
+}
+
+/** The trip under way today (a plan with daily money in yen), if any. */
+function activeTrip(profile: Profile, today: string) {
+  return (profile.plans ?? []).find(
+    (p) => !p.closed && (p.daily ?? []).some((l) => typeof l.yen === "number") && today >= p.from && today <= p.to,
+  );
+}
+
+/** While away: today's money in yen first, the full trip budget one tap away. */
+function TripToday({
+  plan,
+  txns,
+  profile,
+  overrides,
+  today,
+  onPlan,
+}: {
+  plan: Plan;
+  txns: Txn[];
+  profile: Profile;
+  overrides: Record<string, string>;
+  today: string;
+  onPlan?: (p: Plan) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const perDayYen = (plan.daily ?? []).reduce((a, l) => a + (l.yen ?? 0), 0);
+  return (
+    <section className="border-t border-rule px-4 sm:px-12 py-6 sm:py-8 max-w-5xl">
+      <h2 className="font-mono text-[11px] uppercase tracking-[0.18em] text-muted">
+        {plan.name} · day {planDays({ from: plan.from, to: today })} of {planDays(plan)}
+      </h2>
+      <YenDays plan={plan} perDayYen={perDayYen} today={today} onSpends={onPlan && ((spends) => onPlan({ ...plan, spends }))} />
+      <button className="mt-3 text-sm text-muted underline hover:text-foreground" onClick={() => setOpen(!open)}>
+        {open ? `Hide the ${plan.name} budget` : `The full ${plan.name} budget`}
+      </button>
+      {open && (
+        <div className="mt-4">
+          <PlanCard p={plan} txns={txns} profile={profile} overrides={overrides} today={today} noDays />
+        </div>
+      )}
+    </section>
+  );
+}
+
+/**
+ * What you owe (cards as the bank apps show them, and loans) and what you have (cash, money on its way, money
+ * owed to you), side by side.
+ */
+function OweHave({ txns, profile, overrides, today }: { txns: Txn[]; profile: Profile; overrides: Record<string, string>; today: string }) {
+  const c = cashPosition(txns, profile, today, overrides);
+  const cash = profile.cash ?? {};
+  const r2 = (n: number) => Math.round(n * 100) / 100;
+  // The page leaves charges the separate fund pays out of each card; add them back to show what the app shows.
+  const cards = c.cards.map((x) => {
+    const a = cash.cards?.[x.source];
+    const atReading = a && typeof a.read === "number" ? Math.max(0, a.read - a.amount) : 0;
+    const since = a
+      ? txns
+          .filter((t) => t.source === x.source && t.kind === "spend" && t.date > a.asOf && t.date <= today && categorise(t, profile, overrides) === "separate")
+          .reduce((s2, t) => s2 + t.amount, 0)
+      : 0;
+    const fund = r2(atReading + since);
+    return { ...x, app: r2(x.owed + fund), fund };
+  });
+  const debts = profile.debts.map((d) => ({ name: d.name, left: debtRemaining(d), payment: d.payment })).filter((d) => d.left > 0.005);
+  const cardsTotal = cards.reduce((a, x) => a + x.app, 0);
+  const owe = cardsTotal + debts.reduce((a, d) => a + d.left, 0);
+  const incoming = cash.incoming ?? [];
+  const inTotal = incoming.reduce((a, x) => a + x.amount, 0);
+  const bankNow = c.bank?.now ?? 0;
+  const have = bankNow + inTotal + c.owedToYou;
+  const afterCards = have - cardsTotal;
+  const label = "font-mono text-[11px] uppercase tracking-[0.18em] text-muted";
+  const row = "flex justify-between gap-4";
+  const signed = (n: number) => (n < 0 ? `−${money(-n)}` : money(n));
+  return (
+    <section className="border-t border-rule px-4 sm:px-12 py-6 sm:py-8 max-w-5xl">
+      <div className="grid gap-8 sm:grid-cols-2">
+        <div>
+          <h2 className={label}>What you owe</h2>
+          <div className="mt-1 text-3xl font-semibold tabular-nums">{money(owe)}</div>
+          <ul className="mt-3 space-y-2 text-sm">
+            {cards.map((x) => (
+              <li key={x.source}>
+                <div className={row}>
+                  <span className="text-foreground/90">{CARD_LABELS[x.source] ?? x.source} card</span>
+                  <span className="tabular-nums">{money(x.app)}</span>
+                </div>
+                <div className="text-xs" style={x.overdue || (x.statement > 0.005 && x.daysLeft <= 3) ? { color: OVER } : undefined}>
+                  <span className={x.overdue || (x.statement > 0.005 && x.daysLeft <= 3) ? "" : "text-muted"}>
+                    {x.overdue
+                      ? `⚠ Statement overdue (was due ${short(x.due)})`
+                      : x.statement > 0.005
+                        ? `Pay the statement in full by ${short(x.due)}`
+                        : `Nothing due now · next statement due ${short(x.next.due)}`}
+                    {x.fund > 0.005 && ` · ${money(x.fund)} of it is covered by the separate fund`}
+                  </span>
+                </div>
+              </li>
+            ))}
+            {debts.map((d) => (
+              <li key={d.name} className={row}>
+                <span className="text-foreground/90">
+                  {d.name} <span className="text-xs text-muted">· {money(d.payment)} a month</span>
+                </span>
+                <span className="tabular-nums">{money(d.left)}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
+        <div>
+          <h2 className={label}>What you have</h2>
+          <div className="mt-1 text-3xl font-semibold tabular-nums">{money(have)}</div>
+          <ul className="mt-3 space-y-2 text-sm">
+            <li>
+              <div className={row}>
+                <span className="text-foreground/90">Cash</span>
+                <span className="tabular-nums">{money(bankNow)}</span>
+              </div>
+              {c.bank && (
+                <div className="text-xs text-muted">
+                  {(cash.pockets ?? []).map((x) => `${x.name} ${money(x.amount)}`).join(" · ")} on {short(c.bank.asOf)}
+                  {Math.abs(c.bank.moved) > 0.5 && `, ${signed(c.bank.moved)} since`}
+                </div>
+              )}
+            </li>
+            {incoming.map((x) => (
+              <li key={x.label} className={row}>
+                <span className="text-foreground/90">
+                  Coming in <span className="text-xs text-muted">· {x.label}</span>
+                </span>
+                <span className="tabular-nums">{money(x.amount)}</span>
+              </li>
+            ))}
+            {c.owedToYou > 0 && (
+              <li className={row}>
+                <span className="text-foreground/90">Owed to you</span>
+                <span className="tabular-nums">{money(c.owedToYou)}</span>
+              </li>
+            )}
+            <li className={`${row} border-t border-rule pt-2 font-medium`}>
+              <span>If the cards were paid off today</span>
+              <span className="tabular-nums" style={{ color: afterCards >= 0 ? GOOD : OVER }}>
+                {signed(afterCards)} left
+              </span>
+            </li>
+          </ul>
+          <p className="mt-2 text-xs text-muted">Loans are paid from each pay, so they&apos;re not taken off here.</p>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+/** One line per plan (a trip, the sofa): where it stands, with the full budget one tap away. */
+function PlansCompact({
   plans,
   txns,
   profile,
   overrides,
   today,
+  skip,
+  onPlan,
 }: {
   plans: Plan[];
   txns: Txn[];
   profile: Profile;
   overrides: Record<string, string>;
   today: string;
+  /** A plan already shown above (the trip under way). */
+  skip?: string;
+  onPlan?: (p: Plan) => void;
 }) {
-  const ordered = [...plans].sort((a, b) => Number(!!a.closed) - Number(!!b.closed) || a.from.localeCompare(b.from));
+  const [shown, setShown] = useState<string | null>(null);
+  const [showClosed, setShowClosed] = useState(false);
+  const open = plans.filter((p) => !p.closed && p.to >= today && p.id !== skip).sort((a, b) => a.from.localeCompare(b.from));
+  const closed = plans.filter((p) => (p.closed || p.to < today) && p.id !== skip);
+  if (!open.length && !closed.length) return null;
+  const line = (p: Plan) => {
+    const left = p.budget - planSpent(p, txns, profile, overrides);
+    const perDayYen = (p.daily ?? []).every((l) => typeof l.yen === "number") && (p.daily ?? []).length
+      ? (p.daily ?? []).reduce((a, l) => a + (l.yen ?? 0), 0)
+      : undefined;
+    const startsIn = Math.round((Date.parse(`${p.from}T00:00:00Z`) - Date.parse(`${today}T00:00:00Z`)) / 86_400_000);
+    const when = p.closed ? "closed" : startsIn > 0 && perDayYen ? `starts in ${startsIn} day${startsIn === 1 ? "" : "s"}` : `${short(p.from)} – ${short(p.to)}`;
+    const money2 = left >= 0 ? `${money(left)} left of ${money(p.budget)}` : `⚠ ${money(-left)} over ${money(p.budget)}`;
+    return { when, money: money2, perDayYen, over: left < 0 };
+  };
+  const list = (ps: Plan[]) => (
+    <ul className="mt-3 divide-y divide-rule text-sm">
+      {ps.map((p) => {
+        const l = line(p);
+        return (
+          <li key={p.id} className="py-2">
+            <button className="flex w-full flex-wrap items-baseline justify-between gap-2 text-left" onClick={() => setShown(shown === p.id ? null : p.id)}>
+              <span className="text-foreground/90">
+                {p.name} <span className="text-xs text-muted">· {l.when}</span>
+              </span>
+              <span className="tabular-nums" style={l.over ? { color: OVER } : undefined}>
+                {l.money}
+                {l.perDayYen && <span className="text-muted"> · ¥{yenFmt.format(l.perDayYen)} a day</span>}
+                <span className="ml-2 text-muted">{shown === p.id ? "▴" : "▾"}</span>
+              </span>
+            </button>
+            {shown === p.id && (
+              <div className="mt-3">
+                <PlanCard p={p} txns={txns} profile={profile} overrides={overrides} today={today} onPlan={onPlan} />
+              </div>
+            )}
+          </li>
+        );
+      })}
+    </ul>
+  );
   return (
     <section className="border-t border-rule px-4 sm:px-12 py-6 sm:py-8 max-w-5xl">
       <h2 className="font-mono text-[11px] uppercase tracking-[0.18em] text-muted">Plans · paid outside the monthly budget</h2>
-      <div className="mt-4 space-y-8">
-        {ordered.map((p) => {
-          const days = planDays(p);
-          const spent = planSpent(p, txns, profile, overrides);
-          const left = p.budget - spent;
-          const perDay = (p.daily ?? []).reduce((a, l) => a + l.amount, 0);
-          const perDayYen = (p.daily ?? []).every((l) => typeof l.yen === "number")
-            ? (p.daily ?? []).reduce((a, l) => a + (l.yen ?? 0), 0)
-            : undefined;
-          const oneOffs = (p.lines ?? []).reduce((a, l) => a + l.amount, 0);
-          const oneOffsYen = (p.lines ?? []).filter((l) => typeof l.yen === "number").reduce((a, l) => a + (l.yen ?? 0), 0);
-          const dayNow = today >= p.from && today <= p.to ? planDays({ from: p.from, to: today }) : undefined;
-          // Check-ins: the daily money spent by the end of every few days, and the last day.
-          const marks = perDayYen
-            ? Array.from(new Set([...Array.from({ length: Math.floor(days / 3) }, (_, i) => (i + 1) * 3), days])).filter((d) => d <= days)
-            : [];
-          const dateOf = (d: number) => {
-            const x = new Date(Date.parse(`${p.from}T00:00:00Z`) + (d - 1) * 86_400_000);
-            return x.toISOString().slice(0, 10);
-          };
-          return (
-            <div key={p.id}>
-              <div className="flex flex-wrap items-baseline justify-between gap-2">
-                <span className="text-base text-foreground/90">
-                  {p.name}
-                  {p.closed && <span className="ml-2 font-mono text-[11px] uppercase tracking-[0.14em] text-muted">closed</span>}
-                </span>
-                <span className="text-muted">
-                  {short(p.from)} – {short(p.to)} · {days} day{days === 1 ? "" : "s"}
-                  {dayNow && ` · today is day ${dayNow}`}
-                </span>
-              </div>
-              <p className="mt-1 text-sm">
-                Budget <span className="tabular-nums">{money(p.budget)}</span> · used{" "}
-                <span className="tabular-nums">{aud2.format(spent)}</span>
-                {p.spentAsOf && <span className="text-muted"> (to {short(p.spentAsOf)})</span>} ·{" "}
-                {left >= 0 ? (
-                  <span className="tabular-nums" style={{ color: GOOD }}>
-                    {aud2.format(left)} left
-                  </span>
-                ) : (
-                  <span className="tabular-nums" style={{ color: OVER }}>
-                    ⚠ {aud2.format(-left)} over
-                  </span>
-                )}
-                {typeof p.spent !== "number" && !p.closed && (
-                  <span className="block text-xs text-muted">
-                    Counts charges marked &ldquo;Covered by separate fund&rdquo; in these dates; spending on a card the phone doesn&apos;t
-                    see (e.g. a yen card) isn&apos;t in it.
-                  </span>
-                )}
-              </p>
-              {perDay > 0 && (
-                <>
-                  <h3 className="mt-4 text-xs uppercase tracking-[0.14em] text-muted">Every day</h3>
-                  <PlanTable rows={p.daily} total={{ aud: perDay, yen: perDayYen }} totalLabel="Per day" />
-                  <p className="mt-1 text-sm text-muted">
-                    × {days} days = <span className="tabular-nums text-foreground/90">{money(perDay * days)}</span>
-                    {perDayYen !== undefined && ` (${yen(perDayYen * days)})`}. Unspent money rolls into the next day.
-                  </p>
-                </>
-              )}
-              {oneOffs > 0 && (
-                <>
-                  <h3 className="mt-4 text-xs uppercase tracking-[0.14em] text-muted">On top of the daily money</h3>
-                  <PlanTable rows={p.lines} total={{ aud: oneOffs, yen: oneOffsYen || undefined }} />
-                </>
-              )}
-              {perDay > 0 && (
-                <p className="mt-3 text-sm">
-                  Whole plan: <span className="tabular-nums">{money(perDay * days + oneOffs)}</span> of{" "}
-                  <span className="tabular-nums">{money(p.budget)}</span>
-                  {p.yenRate && <span className="text-muted"> · yen at ~¥{p.yenRate} per dollar</span>}
-                </p>
-              )}
-              {marks.length > 0 && perDayYen !== undefined && !p.closed && (
-                <>
-                  <h3 className="mt-4 text-xs uppercase tracking-[0.14em] text-muted">Check-ins · daily money spent by the end of</h3>
-                  <ul className="mt-2 flex flex-wrap gap-x-6 gap-y-1 text-sm">
-                    {marks.map((d) => (
-                      <li key={d} className={dayNow === d ? "text-foreground" : "text-foreground/80"}>
-                        {short(dateOf(d))} (day {d}): <span className="tabular-nums">{yen(perDayYen * d)}</span>
-                      </li>
-                    ))}
-                  </ul>
-                </>
-              )}
-              {p.notes?.length ? (
-                <ul className="mt-3 list-disc space-y-1 pl-5 text-sm text-muted">
-                  {p.notes.map((n, i) => (
-                    <li key={i}>{n}</li>
-                  ))}
-                </ul>
-              ) : null}
-            </div>
-          );
-        })}
-      </div>
+      {list(open)}
+      {closed.length > 0 && (
+        <>
+          <button className="mt-2 text-sm text-muted underline hover:text-foreground" onClick={() => setShowClosed(!showClosed)}>
+            {showClosed ? "Hide finished plans" : `Finished plans (${closed.length})`}
+          </button>
+          {showClosed && list(closed)}
+        </>
+      )}
     </section>
+  );
+}
+
+function PlanCard({
+  p,
+  txns,
+  profile,
+  overrides,
+  today,
+  onPlan,
+  noDays,
+}: {
+  p: Plan;
+  txns: Txn[];
+  profile: Profile;
+  overrides: Record<string, string>;
+  today: string;
+  onPlan?: (p: Plan) => void;
+  /** The day-by-day yen view is already shown (the trip under way). */
+  noDays?: boolean;
+}) {
+  const days = planDays(p);
+  const spent = planSpent(p, txns, profile, overrides);
+  const left = p.budget - spent;
+  const perDay = (p.daily ?? []).reduce((a, l) => a + l.amount, 0);
+  const perDayYen = (p.daily ?? []).every((l) => typeof l.yen === "number")
+    ? (p.daily ?? []).reduce((a, l) => a + (l.yen ?? 0), 0)
+    : undefined;
+  const oneOffs = (p.lines ?? []).reduce((a, l) => a + l.amount, 0);
+  const oneOffsYen = (p.lines ?? []).filter((l) => typeof l.yen === "number").reduce((a, l) => a + (l.yen ?? 0), 0);
+  const dayNow = today >= p.from && today <= p.to ? planDays({ from: p.from, to: today }) : undefined;
+  // Check-ins: the daily money spent by the end of every few days, and the last day.
+  const marks = perDayYen
+    ? Array.from(new Set([...Array.from({ length: Math.floor(days / 3) }, (_, i) => (i + 1) * 3), days])).filter((d) => d <= days)
+    : [];
+  const dateOf = (d: number) => {
+    const x = new Date(Date.parse(`${p.from}T00:00:00Z`) + (d - 1) * 86_400_000);
+    return x.toISOString().slice(0, 10);
+  };
+  return (
+    <div key={p.id}>
+      <div className="flex flex-wrap items-baseline justify-between gap-2">
+        <span className="text-base text-foreground/90">
+          {p.name}
+          {p.closed && <span className="ml-2 font-mono text-[11px] uppercase tracking-[0.14em] text-muted">closed</span>}
+        </span>
+        <span className="text-muted">
+          {short(p.from)} – {short(p.to)} · {days} day{days === 1 ? "" : "s"}
+          {dayNow && ` · today is day ${dayNow}`}
+        </span>
+      </div>
+      <p className="mt-1 text-sm">
+        Budget <span className="tabular-nums">{money(p.budget)}</span> · used{" "}
+        <span className="tabular-nums">{aud2.format(spent)}</span>
+        {p.spentAsOf && <span className="text-muted"> (to {short(p.spentAsOf)})</span>} ·{" "}
+        {left >= 0 ? (
+          <span className="tabular-nums" style={{ color: GOOD }}>
+            {aud2.format(left)} left
+          </span>
+        ) : (
+          <span className="tabular-nums" style={{ color: OVER }}>
+            ⚠ {aud2.format(-left)} over
+          </span>
+        )}
+        {typeof p.spent !== "number" && !p.closed && (
+          <span className="block text-xs text-muted">
+            Counts charges marked &ldquo;Covered by separate fund&rdquo; in these dates
+            {p.match ? ` and charges at ${p.match.split("|").join(", ")}` : ""}
+            {p.yenRate ? ", plus yen spending from the yen card" : ""}.
+          </span>
+        )}
+      </p>
+      {perDay > 0 && (
+        <>
+          <h3 className="mt-4 text-xs uppercase tracking-[0.14em] text-muted">Every day</h3>
+          <PlanTable rows={p.daily} total={{ aud: perDay, yen: perDayYen }} totalLabel="Per day" />
+          <p className="mt-1 text-sm text-muted">
+            × {days} days = <span className="tabular-nums text-foreground/90">{money(perDay * days)}</span>
+            {perDayYen !== undefined && ` (${yen(perDayYen * days)})`}. Unspent money rolls into the next day.
+          </p>
+        </>
+      )}
+      {oneOffs > 0 && (
+        <>
+          <h3 className="mt-4 text-xs uppercase tracking-[0.14em] text-muted">On top of the daily money</h3>
+          <PlanTable rows={p.lines} total={{ aud: oneOffs, yen: oneOffsYen || undefined }} />
+        </>
+      )}
+      {perDay > 0 && (
+        <p className="mt-3 text-sm">
+          Whole plan: <span className="tabular-nums">{money(perDay * days + oneOffs)}</span> of{" "}
+          <span className="tabular-nums">{money(p.budget)}</span>
+          {p.yenRate && <span className="text-muted"> · yen at ~¥{p.yenRate} per dollar</span>}
+        </p>
+      )}
+      {perDayYen !== undefined && !p.closed && !noDays && (
+        <YenDays plan={p} perDayYen={perDayYen} today={today} onSpends={onPlan && ((spends) => onPlan({ ...p, spends }))} />
+      )}
+      {marks.length > 0 && perDayYen !== undefined && !p.closed && (
+        <>
+          <h3 className="mt-4 text-xs uppercase tracking-[0.14em] text-muted">Check-ins · daily money spent by the end of</h3>
+          <ul className="mt-2 flex flex-wrap gap-x-6 gap-y-1 text-sm">
+            {marks.map((d) => (
+              <li key={d} className={dayNow === d ? "text-foreground" : "text-foreground/80"}>
+                {short(dateOf(d))} (day {d}): <span className="tabular-nums">{yen(perDayYen * d)}</span>
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+      {p.notes?.length ? (
+        <ul className="mt-3 list-disc space-y-1 pl-5 text-sm text-muted">
+          {p.notes.map((n, i) => (
+            <li key={i}>{n}</li>
+          ))}
+        </ul>
+      ) : null}
+    </div>
   );
 }
 
@@ -2227,7 +2736,19 @@ function DailyTracker({
   budget,
   perDayLeft,
   labels,
+  away = new Set<string>(),
+  awayLabel = "away",
+  planned = new Set<string>(),
+  uncategorised = 0,
+  onCategorise,
 }: {
+  /** What to show on days away (the plan's name). */
+  awayLabel?: string;
+  /** Charges paid from money set aside: not counted against the day. */
+  planned?: Set<string>;
+  /** Charges with no category yet (not counted anywhere until they have one). */
+  uncategorised?: number;
+  onCategorise?: () => void;
   period: Period;
   today: string;
   rows: PeriodSummary["txns"];
@@ -2235,13 +2756,20 @@ function DailyTracker({
   /** This period only: what's left to spend each day until payday. */
   perDayLeft: number | null;
   labels?: Record<string, string>;
+  /** Days away (a trip with its own budget): no home budget, shown as away. */
+  away?: Set<string>;
 }) {
   const [picked, setPicked] = useState<string | null>(null);
   const days: string[] = [];
   for (let d = period.start; d <= period.end; d = new Date(Date.parse(d) + 86_400_000).toISOString().slice(0, 10)) days.push(d);
-  const daily = rows.filter((t) => t.kind === "spend" && !t.expected && BUCKETS.some((b) => b.id === t.assignment && b.id !== "bills"));
+  const daily = rows.filter((t) => t.kind === "spend" && !t.expected && DAILY_BUCKETS.has(t.assignment) && !planned.has(t.id));
+  // Spending on the day that isn't counted against it (just because, one-offs, set aside): listed, not added.
+  const notDaily = rows.filter(
+    (t) => t.kind === "spend" && !t.expected && !daily.includes(t) && (BUCKETS.some((b) => b.id === t.assignment && b.id !== "bills") || t.assignment === "uncategorised"),
+  );
   const spentOn = (d: string) => daily.filter((t) => t.date === d).reduce((a, t) => a + t.amount, 0);
-  const past = days.filter((d) => d <= today);
+  // Days away are paid for by their plan: "so far" is home days only.
+  const past = days.filter((d) => d <= today && !away.has(d));
   const spentSoFar = past.reduce((a, d) => a + spentOn(d), 0);
   const budgetSoFar = budget * past.length;
   const spentToday = spentOn(today);
@@ -2251,9 +2779,11 @@ function DailyTracker({
   const charges = shown ? daily.filter((t) => t.date === shown).sort((x, y) => (y.at ?? "").localeCompare(x.at ?? "")) : [];
   return (
     <section className="border-t border-rule px-4 sm:px-12 py-6 sm:py-8 max-w-5xl">
-      <h2 className={label}>Day by day · budget {money(budget)} a day</h2>
+      <h2 className={label}>
+        Day by day · budget {money(budget)} a day at home{away.size > 0 && ` · ${away.size} day${away.size === 1 ? "" : "s"} away (see Plans)`}
+      </h2>
       <div className="mt-3 flex flex-wrap gap-x-10 gap-y-3 text-sm tabular-nums">
-        {days.includes(today) && (
+        {days.includes(today) && !away.has(today) && (
           <div>
             <div className="text-muted">Today</div>
             <div className="text-2xl font-semibold" style={{ color: spentToday > budget ? OVER : undefined }}>
@@ -2263,7 +2793,7 @@ function DailyTracker({
         )}
         {perDayLeft !== null && (
           <div>
-            <div className="text-muted">Left each day to payday</div>
+            <div className="text-muted">Left each home day to payday</div>
             <div className="text-2xl font-semibold" style={{ color: perDayLeft >= budget ? GOOD : OVER }}>
               {perDayLeft < 0 ? `−${money(-perDayLeft)}` : money(perDayLeft)}
             </div>
@@ -2271,7 +2801,7 @@ function DailyTracker({
         )}
         <div>
           <div className="text-muted">
-            {past.length} day{past.length === 1 ? "" : "s"} so far
+            {past.length} {away.size > 0 ? "home " : ""}day{past.length === 1 ? "" : "s"} so far
           </div>
           <div className="text-2xl font-semibold" style={{ color: spentSoFar > budgetSoFar ? OVER : undefined }}>
             {money(spentSoFar)} <span className="text-base font-normal text-muted">of {money(budgetSoFar)}</span>
@@ -2294,7 +2824,8 @@ function DailyTracker({
         {days.map((d) => {
           const future = d > today;
           const spent = spentOn(d);
-          const over = !future && spent > budget;
+          const isAway = away.has(d);
+          const over = !future && spent > (isAway ? 0 : budget);
           return (
             <button
               key={d}
@@ -2304,7 +2835,7 @@ function DailyTracker({
             >
               <div className="text-muted">{Number(d.slice(8))}</div>
               <div className={future ? "text-muted" : over ? "" : "text-foreground/90"} style={over ? { color: OVER } : undefined}>
-                {future ? "·" : money(spent)}
+                {isAway && (future || spent === 0) ? awayLabel : future ? "·" : money(spent)}
               </div>
             </button>
           );
@@ -2315,26 +2846,69 @@ function DailyTracker({
         <div className="mt-4 max-w-md text-sm">
           <div className="flex justify-between gap-4">
             <span className="text-foreground/90">{short(shown)}</span>
-            <span className="tabular-nums" style={{ color: spentOn(shown) > budget ? OVER : undefined }}>
-              {money(spentOn(shown))} of {money(budget)}
-              {spentOn(shown) > budget && ` · ⚠ ${money(spentOn(shown) - budget)} over`}
-            </span>
+            {away.has(shown) ? (
+              <span className="text-muted">{awayLabel}</span>
+            ) : (
+              <span className="tabular-nums" style={{ color: spentOn(shown) > budget ? OVER : undefined }}>
+                {money(spentOn(shown))} of {money(budget)}
+                {spentOn(shown) > budget && ` · ⚠ ${money(spentOn(shown) - budget)} over`}
+              </span>
+            )}
           </div>
           {charges.length > 0 ? (
             <ul className="mt-1 text-muted">
               {charges.map((t) => (
                 <li key={t.id} className="flex justify-between gap-4">
-                  <span className="truncate">{labels?.[normaliseDescription(t.description)] ?? t.description}</span>
+                  <span className="min-w-0 break-words">{labels?.[normaliseDescription(t.description)] ?? t.description}</span>
                   <span className="tabular-nums">{aud2.format(t.amount)}</span>
                 </li>
               ))}
             </ul>
           ) : (
-            <p className="mt-1 text-muted">{shown > today ? "Still to come." : "Nothing spent."}</p>
+            <p className="mt-1 text-muted">
+              {away.has(shown) ? `Paid from the ${awayLabel} budget, not this one.` : shown > today ? "Still to come." : "Nothing spent."}
+            </p>
+          )}
+          {away.has(shown) && charges.length > 0 && (
+            <p className="mt-1 text-xs text-muted">
+              Charged to a card, so it counts as home spending. If it was for the trip, give it the category &ldquo;Covered by separate
+              fund&rdquo;.
+            </p>
+          )}
+          {notDaily.filter((t) => t.date === shown).length > 0 && (
+            <>
+              <p className="mt-2 text-xs text-muted">Not counted in the day (comes out of what&apos;s left until payday):</p>
+              <ul className="text-muted">
+                {notDaily
+                  .filter((t) => t.date === shown)
+                  .map((t) => (
+                    <li key={t.id} className="flex justify-between gap-4">
+                      <span className="min-w-0 break-words">
+                        {labels?.[normaliseDescription(t.description)] ?? t.description}{" "}
+                        <span className="text-xs">
+                          · {t.assignment === "uncategorised" ? "needs a category" : planned.has(t.id) ? "set aside" : bucketLabel(t.assignment)}
+                        </span>
+                      </span>
+                      <span className="tabular-nums">{aud2.format(t.amount)}</span>
+                    </li>
+                  ))}
+              </ul>
+            </>
           )}
         </div>
       )}
-      <p className="mt-3 text-xs text-muted">Bills and subscriptions are left out; they&apos;re planned for separately.</p>
+      {uncategorised > 0 && (
+        <p className="mt-3 text-sm">
+          <button className="underline" onClick={onCategorise}>
+            {uncategorised} charge{uncategorised === 1 ? "" : "s"} need{uncategorised === 1 ? "s" : ""} a category
+          </button>{" "}
+          <span className="text-muted">(not counted until they have one)</span>
+        </p>
+      )}
+      <p className="mt-3 text-xs text-muted">
+        Counts food, entertainment and others. Bills, just because and one-off purchases are left out of the day; they come
+        out of what you can spend until payday.
+      </p>
     </section>
   );
 }
@@ -2351,7 +2925,10 @@ function PayEquation({
   carried,
   runway,
   separate = 0,
+  simple = false,
 }: {
+  /** Just the headline; the statement behind "How this is worked out". */
+  simple?: boolean;
   pay: number;
   payNote: string;
   /** Brought in from savings to cover this period. */
@@ -2363,7 +2940,7 @@ function PayEquation({
   debts: { name: string; amount: number; planned: boolean }[];
   carried: number;
   /** This period only: days left to payday (incl. today), regular charges still to come, savings still to move. */
-  runway?: { days: number; bills: number; savingsToGo: number };
+  runway?: { days: number; away?: number; bills: number; savingsToGo: number; setAside?: number; setAsideLabels?: string[]; until?: string };
   /** Spending covered by the separate fund (kept out of everything above). */
   separate?: number;
 }) {
@@ -2376,22 +2953,27 @@ function PayEquation({
   const out = parts.reduce((a, p) => a + p.amount, 0);
   const left = pay + topUp - out;
   const signed = (n: number) => (n < 0 ? `−${money(-n)}` : money(n));
-  const free = runway ? left - runway.bills - runway.savingsToGo : left;
+  const free = runway ? left - runway.bills - runway.savingsToGo - (runway.setAside ?? 0) : left;
   const perDay = runway && runway.days > 0 ? free / runway.days : null;
   const label = "font-mono text-[10px] uppercase tracking-[0.18em] text-muted";
+  const [showWorking, setShowWorking] = useState(false);
   return (
     <section className="border-t border-rule px-4 sm:px-12 py-6 sm:py-8 max-w-5xl">
       {/* The headline: what can still be spent before payday, and what that is per day. */}
       <div className="flex flex-wrap items-end gap-x-10 gap-y-4">
         <div>
-          <div className={label}>{runway ? "Left to spend until payday" : "Remaining"}</div>
+          <div className={label}>
+            {runway ? `You can spend until payday${runway.until ? ` (${short(new Date(Date.parse(`${runway.until}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10))})` : ""}` : "Remaining"}
+          </div>
           <div className="mt-1 text-5xl sm:text-6xl font-semibold tracking-tight tabular-nums" style={{ color: free >= 0 ? GOOD : OVER }}>
             {signed(free)}
           </div>
         </div>
         {perDay !== null && (
           <div>
-            <div className={label}>{runway!.days} day{runway!.days === 1 ? "" : "s"} to payday</div>
+            <div className={label}>
+              {runway!.days} home day{runway!.days === 1 ? "" : "s"} to payday{runway!.away ? ` (+${runway!.away} away)` : ""}
+            </div>
             <div className="mt-1 text-4xl sm:text-5xl font-semibold tracking-tight tabular-nums" style={{ color: perDay >= 0 ? GOOD : OVER }}>
               {signed(perDay)}
               <span className="text-lg font-normal text-muted"> / day</span>
@@ -2399,16 +2981,26 @@ function PayEquation({
           </div>
         )}
       </div>
-      {runway && runway.bills + runway.savingsToGo > 0 && (
+      {!simple && runway && runway.bills + runway.savingsToGo + (runway.setAside ?? 0) > 0 && (
         <p className="mt-2 text-sm text-muted">
           {money(left)} left of your pay
           {runway.bills > 0 && ` − ${money(runway.bills)} of bills still due`}
           {runway.savingsToGo > 0 && ` − ${money(runway.savingsToGo)} savings still to move`}
+          {(runway.setAside ?? 0) > 0 && ` − ${money(runway.setAside ?? 0)} set aside (${(runway.setAsideLabels ?? []).join(", ")})`}
         </p>
       )}
       {free < 0 && <p className="mt-1 text-sm" style={{ color: OVER }}>⚠ More is committed than is left of this pay.</p>}
+      {runway && (runway.away ?? 0) > 0 && (
+        <p className="mt-1 text-sm text-muted">Days away are paid for by their plan, so they&apos;re not in the per-day figure.</p>
+      )}
+      {simple && (
+        <button className="mt-2 text-sm text-muted underline hover:text-foreground" onClick={() => setShowWorking(!showWorking)}>
+          {showWorking ? "Hide how this is worked out" : "How this is worked out"}
+        </button>
+      )}
 
       {/* Where the pay went, as a small statement. */}
+      {(!simple || showWorking) && (
       <ul className="mt-5 max-w-md rounded border border-rule px-4 py-3 text-sm tabular-nums">
         <li className="flex justify-between gap-4">
           <span className="text-muted">Pay {payNote}</span>
@@ -2430,8 +3022,33 @@ function PayEquation({
           <span>= Remaining of pay</span>
           <span style={{ color: left >= 0 ? GOOD : OVER }}>{signed(left)}</span>
         </li>
+        {runway && runway.bills > 0 && (
+          <li className="flex justify-between gap-4 text-muted">
+            <span>− Bills still to come</span>
+            <span className="text-foreground/80">{money(runway.bills)}</span>
+          </li>
+        )}
+        {runway && runway.savingsToGo > 0 && (
+          <li className="flex justify-between gap-4 text-muted">
+            <span>− Savings still to move</span>
+            <span className="text-foreground/80">{money(runway.savingsToGo)}</span>
+          </li>
+        )}
+        {runway && (runway.setAside ?? 0) > 0 && (
+          <li className="flex justify-between gap-4 text-muted">
+            <span>− Set aside ({(runway.setAsideLabels ?? []).join(", ")})</span>
+            <span className="text-foreground/80">{money(runway.setAside ?? 0)}</span>
+          </li>
+        )}
+        {runway && (
+          <li className="mt-1 flex justify-between gap-4 border-t border-rule pt-1 font-medium">
+            <span>= You can spend until payday</span>
+            <span style={{ color: free >= 0 ? GOOD : OVER }}>{signed(free)}</span>
+          </li>
+        )}
       </ul>
-      {separate > 0 && (
+      )}
+      {!simple && separate > 0 && (
         <p className="mt-3 max-w-md text-sm text-muted">
           Covered by your separate fund: <span className="text-foreground/90 tabular-nums">{money(separate)}</span>. It&apos;s
           left out of the numbers above; move that much in from the fund to cover it.
@@ -2698,7 +3315,7 @@ function RecurringSettings({
 /** A category from the rules ("groceries") or a bucket id, as the bucket it counts against. */
 const toBucket = (category: string) => (BUCKETS.some((b) => b.id === category) ? category : (toAssignment(category) ?? "others"));
 
-/** Connecting the phone feed: Google Wallet, Amex, NAB, CommBank and ING notifications, sent by the Finance Feed app. */
+/** Connecting the phone feed: Google Wallet, Amex, NAB, CommBank, ING (and Wise, in yen) notifications, sent by the Finance Feed app. */
 function PhoneSettings({
   phone,
   onConnect,
@@ -2742,7 +3359,7 @@ function PhoneSettings({
       <p className="mt-2 text-sm text-muted">
         {phone.connected
           ? `Connected${phone.connectedAt ? ` (key from ${when(phone.connectedAt)})` : ""}. Payments your phone reports appear here within a minute while this page is open.${phone.checkedAt ? ` Last checked ${when(phone.checkedAt)}${phone.filed ? `, ${phone.filed} new` : ""}.` : ""}`
-          : "Not connected. The Finance Feed app on your phone can send each payment notification (Google Wallet, Amex, NAB, CommBank, ING) here as it happens, encrypted on arrival."}
+          : "Not connected. The Finance Feed app on your phone can send each payment notification (Google Wallet, Amex, NAB, CommBank, ING, and Wise in yen on a trip) here as it happens, encrypted on arrival."}
       </p>
       <div className="mt-3 flex flex-wrap gap-3 text-sm">
         <button
@@ -2869,6 +3486,8 @@ function PhoneLog({
                         Remove
                       </button>
                     </>
+                  ) : e.why ? (
+                    <span className="text-foreground/80">Filed: {e.why}</span>
                   ) : (
                     <span className="text-muted">Filed (since replaced or removed)</span>
                   )

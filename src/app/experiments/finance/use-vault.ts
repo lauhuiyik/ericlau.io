@@ -5,8 +5,8 @@ import { MAX_CT_CHARS, type VaultEnvelope, type VaultKdf, parseEnvelope } from "
 import { WrongPassphraseError, deriveKey, newKdf, open, seal } from "@/lib/vault-crypto";
 import { forgetKey, forgetKeyFor, recallKey, rememberKey } from "@/lib/vault-device";
 import { newInboxKeys, newPhoneToken, openInbox, parseInboxEnvelope, sha256Hex } from "@/lib/vault-inbox";
-import { MANUAL_VIA, PAYMENT_VIAS, type PhoneNote, readNote, readUpdateNote, readVerifyNote } from "@/lib/phone-feed";
-import { type BalanceReading, type Txn, cashFromReadings } from "@/lib/finance";
+import { MANUAL_VIA, PAYMENT_VIAS, type PhoneNote, readNote, readUpdateNote, readVerifyNote, readYenNote } from "@/lib/phone-feed";
+import { type BalanceReading, type PlanSpend, type Txn, cashFromReadings, sameYenSpend, yenPlanFor } from "@/lib/finance";
 import {
   EMPTY_DATA,
   type PhoneLogEntry,
@@ -446,6 +446,10 @@ function createVault(ui: Setters) {
         const log: PhoneLogEntry[] = [];
         const readings: BalanceReading[] = [];
         const updates: NonNullable<PhoneState["updates"]> = [];
+        // Yen on the trip's card: payments to add to the plan, and the card's balance as Verify read it.
+        const yenAdds: { planId: string; spend: PlanSpend }[] = [];
+        const yenReads: { planId: string; date: string; balance: number; loaded?: number }[] = [];
+        const yenFmt = (n: number) => `${n < 0 ? "−" : ""}¥${Math.abs(n).toLocaleString("en-AU")}`;
         for (const e of entries) {
           const env = parseInboxEnvelope(e.envelope);
           let note: PhoneNote | null = null;
@@ -472,7 +476,14 @@ function createVault(ui: Setters) {
             let why: string;
             if (verify.kind === "balances") {
               readings.push(...verify.readings);
-              why = `balances from Verify (${verify.readings.map((r) => r.source).join(", ") || "none read"})`;
+              const yenRead: string[] = [];
+              for (const y of verify.yen) {
+                const plan = yenPlanFor(data.profile.plans, y.date, { before: 30 });
+                if (!plan) continue;
+                yenReads.push({ planId: plan.id, ...y });
+                yenRead.push(`yen card ${yenFmt(y.balance)} (${plan.name})`);
+              }
+              why = `balances from Verify (${[...verify.readings.map((r) => r.source), ...yenRead].join(", ") || "none read"})`;
             } else {
               const ids = data.txns
                 .filter(
@@ -489,6 +500,29 @@ function createVault(ui: Setters) {
               why = ids.length ? `removed by Verify: ${verify.merchant ?? ""} ${verify.amount.toFixed(2)}` : "Verify asked to remove a row that's already gone";
             }
             log.push({ id: e.id, receivedAt: note.receivedAt, app: note.app, title: note.title, text: note.text, result: "skipped", why });
+            done.push(e.id);
+            continue;
+          }
+          // A yen payment on the trip's card: it goes on the trip's day, not the monthly budget.
+          const yenSpend = readYenNote(note);
+          const yenPlan = yenSpend ? yenPlanFor(data.profile.plans, yenSpend.date) : undefined;
+          if (yenSpend && yenPlan) {
+            const spend: PlanSpend = { date: yenSpend.date, yen: yenSpend.yen, label: yenSpend.label, at: yenSpend.at };
+            const there =
+              (yenPlan.spends ?? []).some((x) => sameYenSpend(x, spend)) ||
+              yenAdds.some((x) => x.planId === yenPlan.id && sameYenSpend(x.spend, spend));
+            if (!there) yenAdds.push({ planId: yenPlan.id, spend });
+            log.push({
+              id: e.id,
+              receivedAt: note.receivedAt,
+              app: note.app,
+              title: note.title,
+              text: note.text,
+              result: there ? "skipped" : "filed",
+              why: there
+                ? `already on ${yenPlan.name}: ${yenFmt(spend.yen)} ${spend.label}`
+                : `${yenPlan.name}, ${spend.date.slice(8)}/${spend.date.slice(5, 7)}: ${yenFmt(spend.yen)} ${spend.label}`,
+            });
             done.push(e.id);
             continue;
           }
@@ -510,6 +544,22 @@ function createVault(ui: Setters) {
           else unreadable.push({ id: e.id, note, why: res.why });
         }
         if (add.length) applyEdits({ t: "txns", add });
+        if (yenAdds.length || yenReads.length) {
+          const plans = (data.profile.plans ?? []).map((p) => {
+            const adds = yenAdds.filter((x) => x.planId === p.id).map((x) => x.spend);
+            const reads = yenReads.filter((x) => x.planId === p.id).sort((a, b) => a.date.localeCompare(b.date));
+            const last = reads[reads.length - 1];
+            if (!adds.length && !last) return p;
+            const next = { ...p, spends: [...(p.spends ?? []), ...adds] };
+            if (last && (!p.yenAsOf || last.date >= p.yenAsOf)) {
+              next.yenBalance = last.balance;
+              next.yenAsOf = last.date;
+              if (last.loaded !== undefined) next.yenLoaded = last.loaded;
+            }
+            return next;
+          });
+          applyEdits({ t: "profile", patch: { plans } });
+        }
         // Balances last, so payments in the same batch are already filed when the separate fund's share is taken out.
         if (readings.length) applyEdits({ t: "profile", patch: { cash: cashFromReadings(readings, data.txns, data.profile, data.overrides) } });
         if (log.length) applyEdits({ t: "phoneLog", add: log });

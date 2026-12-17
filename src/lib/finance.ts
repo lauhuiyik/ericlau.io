@@ -200,7 +200,32 @@ export type Profile = {
   plans?: Plan[];
   /** Money from a pay period held back for known costs (e.g. flowers, insurance), by period key. */
   setAside?: SetAside[];
+  /** Balances repaid inside a regular bill (a phone on a Telstra plan): owed, but not repaid from pay. */
+  billDebts?: BillDebt[];
 };
+
+/**
+ * A balance repaid inside a regular bill (a phone on a plan): shown in what's owed, going down by `payment` each
+ * time the bill's `day` passes after `asOf`. The bill itself is what the budget counts, so this is not a debt
+ * repaid from pay (that would count the same money twice).
+ */
+export type BillDebt = { name: string; balance: number; payment: number; day: number; asOf: string; bill?: string };
+
+/** What's left on a bill-paid balance on `today`: one payment off for each bill day after `asOf`. */
+export function billDebtLeft(d: BillDebt, today: string): number {
+  const y0 = Number(d.asOf.slice(0, 4));
+  const m0 = Number(d.asOf.slice(5, 7));
+  let paid = 0;
+  for (let i = 0; i < 600; i++) {
+    const y = y0 + Math.floor((m0 - 1 + i) / 12);
+    const m = ((m0 - 1 + i) % 12) + 1;
+    const last = new Date(Date.UTC(y, m, 0)).getUTCDate();
+    const date = `${y}-${String(m).padStart(2, "0")}-${String(Math.min(d.day, last)).padStart(2, "0")}`;
+    if (date > today) break;
+    if (date > d.asOf) paid++;
+  }
+  return Math.max(0, Math.round((d.balance - paid * d.payment) * 100) / 100);
+}
 
 /** `match`: words (separated by "|") in the description of the charge that pays it; once it's paid, it's no longer held back. */
 export type SetAside = { label: string; amount: number; period: string; match?: string };
@@ -938,6 +963,33 @@ export function normaliseProfile(raw: unknown): Profile {
               amount: x.amount,
               period: x.period,
               ...(typeof x.match === "string" && x.match.trim() ? { match: x.match.trim().slice(0, 120) } : {}),
+            })),
+        }
+      : {}),
+    ...(Array.isArray(p.billDebts)
+      ? {
+          billDebts: p.billDebts
+            .filter(
+              (x) =>
+                x &&
+                typeof x.name === "string" &&
+                !!x.name.trim() &&
+                finite(x.balance) &&
+                x.balance >= 0 &&
+                finite(x.payment) &&
+                x.payment > 0 &&
+                finite(x.day) &&
+                x.day >= 1 &&
+                x.day <= 31 &&
+                isIsoDay(x.asOf),
+            )
+            .map((x) => ({
+              name: x.name.trim().slice(0, 80),
+              balance: x.balance,
+              payment: x.payment,
+              day: Math.round(x.day),
+              asOf: x.asOf,
+              ...(typeof x.bill === "string" && x.bill.trim() ? { bill: x.bill.trim().slice(0, 60) } : {}),
             })),
         }
       : {}),

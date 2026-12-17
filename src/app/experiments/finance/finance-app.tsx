@@ -26,6 +26,7 @@ import {
   bucketLabel,
   debtLogged,
   debtPayoff,
+  billDebtLeft,
   debtRemaining,
   debtsForPeriod,
   topUpFor,
@@ -122,6 +123,14 @@ type FixFile = {
   planUpdates?: { id: string; yenLoaded?: number; yenBalance?: number; yenAsOf?: string; spends?: unknown[]; removeSpendsOn?: string[] }[];
   /** Money held back from a pay period for known costs; replaces what was set aside for the periods given. */
   setAside?: { label: string; amount: number; period: string }[];
+  /** Balances repaid inside a regular bill (a phone on a plan), by name: each replaces the one with that name. */
+  billDebts?: unknown[];
+  removeBillDebts?: string[];
+  /**
+   * Regular charges to change or add: `match` is part of the charge's name (alternatives separated by "|"). The
+   * first found gets the new amount and day; with none found, it's added (category bills unless given).
+   */
+  recurring?: { match: string; name?: string; amount: number; day: number; category?: string; merchant?: string }[];
   /** Debt repayments to record: `match` is part of the debt's name (several words separated by "|"). */
   debtLog?: { match: string; period: string; amount: number }[];
   /** Settings to change: the savings set aside each pay, and top-ups from savings by period key. */
@@ -255,6 +264,36 @@ function applyFixFile(
     const add = normaliseProfile({ setAside: fix.setAside }).setAside ?? [];
     profileNow = { ...profileNow, setAside: [...keep, ...add] };
     done.push(`${money(add.reduce((a, x) => a + x.amount, 0))} set aside`);
+  }
+  if (Array.isArray(fix.billDebts) || Array.isArray(fix.removeBillDebts)) {
+    const add = normaliseProfile({ billDebts: fix.billDebts ?? [] }).billDebts ?? [];
+    const gone = new Set([...(fix.removeBillDebts ?? []), ...add.map((x) => x.name)].map((x) => String(x).trim().toLowerCase()));
+    profileNow = { ...profileNow, billDebts: [...(profileNow.billDebts ?? []).filter((x) => !gone.has(x.name.toLowerCase())), ...add] };
+    for (const x of add) done.push(`${x.name}: ${money2(x.balance)} owed, ${money2(x.payment)} a month in the ${x.bill ?? "regular"} bill`);
+    const removed = (fix.removeBillDebts ?? []).length;
+    if (removed) done.push(`${removed} bill-paid balance${removed === 1 ? "" : "s"} removed`);
+  }
+  for (const r of fix.recurring ?? []) {
+    if (!r || typeof r.match !== "string" || typeof r.amount !== "number" || !(r.amount > 0) || typeof r.day !== "number") continue;
+    const words = r.match.toLowerCase().split("|").map((w) => w.trim()).filter(Boolean);
+    const list = profileNow.recurring ?? [];
+    const day = Math.min(31, Math.max(1, Math.round(r.day)));
+    const i = list.findIndex((x) => words.some((w) => x.name.toLowerCase().includes(w)));
+    if (i >= 0) {
+      const before = list[i];
+      profileNow = { ...profileNow, recurring: list.map((x, j) => (j === i ? { ...x, amount: r.amount, day } : x)) };
+      done.push(`regular charge ${before.name}: ${money2(before.amount)} on the ${before.day}${ordinal(before.day)} → ${money2(r.amount)} on the ${day}${ordinal(day)}`);
+    } else {
+      const name = (r.name ?? words[0] ?? "Regular charge").trim().slice(0, 60);
+      let id = `fix-${normaliseDescription(name).toLowerCase().replace(/\s+/g, "-") || "charge"}`;
+      while (list.some((x) => x.id === id)) id += "-2";
+      const merchant = r.merchant ? normaliseDescription(r.merchant) : "";
+      profileNow = {
+        ...profileNow,
+        recurring: [...list, { id, name, amount: r.amount, day, category: r.category ?? "bills", ...(merchant ? { match: merchant } : {}) }],
+      };
+      done.push(`regular charge added: ${name} ${money2(r.amount)} on the ${day}${ordinal(day)}`);
+    }
   }
   for (const d of fix.debtLog ?? []) {
     if (!d || typeof d.match !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(d.period ?? "") || typeof d.amount !== "number") continue;
@@ -1695,7 +1734,15 @@ function OweHave({ txns, profile, overrides, today }: { txns: Txn[]; profile: Pr
     const fund = r2(atReading + since);
     return { ...x, app: r2(x.owed + fund), fund };
   });
-  const debts = profile.debts.map((d) => ({ name: d.name, left: debtRemaining(d), payment: d.payment })).filter((d) => d.left > 0.005);
+  const debts = [
+    ...profile.debts.map((d) => ({ name: d.name, left: debtRemaining(d), payment: d.payment, note: "" })),
+    ...(profile.billDebts ?? []).map((d) => ({
+      name: d.name,
+      left: billDebtLeft(d, today),
+      payment: d.payment,
+      note: ` in the ${d.bill ?? "regular"} bill (${d.day}${ordinal(d.day)})`,
+    })),
+  ].filter((d) => d.left > 0.005);
   const cardsTotal = cards.reduce((a, x) => a + x.app, 0);
   const owe = cardsTotal + debts.reduce((a, d) => a + d.left, 0);
   const incoming = cash.incoming ?? [];
@@ -1734,7 +1781,10 @@ function OweHave({ txns, profile, overrides, today }: { txns: Txn[]; profile: Pr
             {debts.map((d) => (
               <li key={d.name} className={row}>
                 <span className="text-foreground/90">
-                  {d.name} <span className="text-xs text-muted">· {money(d.payment)} a month</span>
+                  {d.name}{" "}
+                  <span className="text-xs text-muted">
+                    · {money(d.payment)} a month{d.note}
+                  </span>
                 </span>
                 <span className="tabular-nums">{money(d.left)}</span>
               </li>

@@ -40,9 +40,52 @@ const HEADERS = {
   "X-Content-Type-Options": "nosniff",
 };
 
+/**
+ * Shared ticks: GET/POST api/ticks. Ticks from anyone logged in are kept in
+ * one JSON object in the private bucket, outside japan27/ so the publish
+ * workflow never overwrites it. Shape: { "<spot id>": { v: 0|1, t: ms } }.
+ */
+const TICKS_KEY = "japan27-state/ticks.json";
+type Ticks = Record<string, { v: 0 | 1; t: number }>;
+const isTicksPath = (parts: string[]) => parts.length === 2 && parts[0] === "api" && parts[1] === "ticks";
+const json = (body: unknown, status = 200) =>
+  new Response(JSON.stringify(body), { status, headers: { ...HEADERS, "Content-Type": "application/json; charset=utf-8" } });
+
+async function readTicks(env: CloudflareEnv): Promise<Ticks> {
+  const o = await env.PRIVATE_BUCKET.get(TICKS_KEY);
+  if (!o) return {};
+  try { return (await o.json()) as Ticks; } catch { return {}; }
+}
+
+export async function POST(request: Request, { params }: { params: Promise<{ path?: string[] }> }) {
+  const { env } = await getCloudflareContext({ async: true });
+  const parts = (await params).path ?? [];
+  if (!(await hasPageSession("japan27", env))) return json({ error: "locked" }, 403);
+  if (!isTicksPath(parts)) return json({ error: "not found" }, 404);
+  let ops: unknown;
+  try { ops = await request.json(); } catch { return json({ error: "bad json" }, 400); }
+  const list = (Array.isArray(ops) ? ops : [ops]) as { id?: unknown; v?: unknown }[];
+  if (list.length > 300) return json({ error: "too many" }, 400);
+  const ticks = await readTicks(env);
+  const now = Date.now();
+  for (const op of list) {
+    if (typeof op?.id !== "string" || !/^[A-Za-z0-9_-]{1,80}$/.test(op.id)) continue;
+    ticks[op.id] = { v: op.v ? 1 : 0, t: now };
+  }
+  if (Object.keys(ticks).length > 2000) return json({ error: "too many" }, 400);
+  await env.PRIVATE_BUCKET.put(TICKS_KEY, JSON.stringify(ticks), {
+    httpMetadata: { contentType: "application/json" },
+  });
+  return json(ticks);
+}
+
 export async function GET(_request: Request, { params }: { params: Promise<{ path?: string[] }> }) {
   const { env } = await getCloudflareContext({ async: true });
   const parts = (await params).path ?? [];
+  if (isTicksPath(parts)) {
+    if (!(await hasPageSession("japan27", env))) return json({ error: "locked" }, 403);
+    return json(await readTicks(env));
+  }
   if (!(await hasPageSession("japan27", env))) {
     // The page itself goes to the login; its files just refuse.
     const isPage = parts.length === 0 || (parts.length === 1 && parts[0] === "index.html");
